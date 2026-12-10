@@ -119,7 +119,7 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     //    且 CtdDispatch 对未知值不实例化任何类 ⇒ 无 pipe 使用 ⇒ 保持 false(分派精确镜像)。
     bool pipeNeeded = false;
     if (strat == CTD_STRAT_ROT) {
-        pipeNeeded = !(tilingData.blkFactor == 1 && tilingData.blkTailFactor == 0);
+        pipeNeeded = false;  // R2: CtdRot 全路径裸 UB + 手工 SetFlag/WaitFlag 双缓冲，零 TPipe/TQue
     } else if (strat == CTD_STRAT_NLAST) {
         pipeNeeded = true;
     } else if (strat == CTD_STRAT_COPY) {

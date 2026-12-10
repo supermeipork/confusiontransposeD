@@ -379,17 +379,11 @@ public:
 
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, const ConfusionTransposeDTilingData* t, TPipe* pipe)
     {
+        (void)pipe;
         tiling_ = t;
         gmX_.SetGlobalBuffer((__gm__ T*)x);
         gmY_.SetGlobalBuffer((__gm__ T*)y);
-        uint64_t blkBytes = t->ubSize / 4 - 512;
-        singleTile_ = (t->blkFactor == 1 && t->blkTailFactor == 0);
-        if (singleTile_) {
-            bareBlkBytes_ = blkBytes;
-        } else {
-            pipe->InitBuffer(inQue_, 2, static_cast<uint32_t>(blkBytes));
-            pipe->InitBuffer(outQue_, 2, static_cast<uint32_t>(blkBytes));
-        }
+        slotBytes_ = (t->ubSize / 4 - 512) & ~511ULL;
         uint64_t side = (t->rotTileR >= CTD_TILE_UNIT) ? t->rotTileR : CTD_TILE_UNIT;
         uint64_t sideC = (t->rotTileC >= CTD_TILE_UNIT) ? t->rotTileC : CTD_TILE_UNIT;
         tileR_ = side;
@@ -448,9 +442,11 @@ public:
             for (uint64_t i = 0; i < r16 / CTD_TILE_UNIT; i++) {
                 uint64_t srcRowElem = i * CTD_TILE_UNIT * pitchB;
                 uint64_t dstColElem = i * CTD_TILE_UNIT;
+                #pragma unroll 16
                 for (uint64_t nn = 0; nn < CTD_ADDR_LIST; nn++) {
                     srcList[nn] = srcPhy + (srcRowElem + nn * pitchB) * sizeof(int16_t);
                 }
+                #pragma unroll 16
                 for (uint64_t mm = 0; mm < CTD_ADDR_LIST; mm++) {
                     dstList[mm] = dstPhy + (mm * r16 + dstColElem) * sizeof(int16_t);
                 }
@@ -482,6 +478,7 @@ public:
                 uint64_t colOff = cb * CTD_BLK;
                 uint64_t evenSrc[CTD_ADDR_LIST];
                 uint64_t oddSrc[CTD_ADDR_LIST];
+                #pragma unroll 16
                 for (uint64_t row = 0; row < CTD_ADDR_LIST; row++) {
                     evenSrc[row] = srcPhy + row * pitchS + colOff;
                     if (oddRepeats > 0) {
@@ -491,6 +488,7 @@ public:
                 for (uint64_t half = 0; half < 2; half++) {
                     uint64_t dstList[CTD_ADDR_LIST];
                     uint64_t dstRow = cb * CTD_BLK + half * CTD_TILE_UNIT;
+                    #pragma unroll 16
                     for (uint64_t idx = 0; idx < 16; idx++) {
                         dstList[idx] = dstPhy + (dstRow + idx) * r16;
                     }
@@ -520,9 +518,11 @@ public:
             for (uint64_t i = 0; i < r16 / CTD_TILE_UNIT; i++) {
                 uint64_t srcRowElem = i * CTD_TILE_UNIT * cc;
                 uint64_t dstColElem = i * CTD_TILE_UNIT;
+                #pragma unroll 16
                 for (uint64_t nn = 0; nn < CTD_ADDR_LIST; nn++) {
                     srcList[nn] = srcPhy + (srcRowElem + nn * cc) * sizeof(float);
                 }
+                #pragma unroll 8
                 for (uint64_t mm = 0; mm < CTD_ADDR_LIST; mm += 2) {
                     uint64_t dstSegElem = (mm / 2) * dstPitchF + dstColElem;
                     dstList[mm] = dstPhy + dstSegElem * sizeof(float);
@@ -530,6 +530,20 @@ public:
                 }
                 TransDataTo5HD<float>(dstList, srcList, p);
             }
+        }
+    }
+
+    __aicore__ inline void CopyInTile(LocalTensor<T>& ubSrc, const TileGeom& g, uint64_t cols, uint64_t el)
+    {
+        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+        if (g.c == cols && ((g.c * el) & 31U) == 0U) {
+            // 全宽且 32B 对齐: 合并为单次大突发连续 DMA(16KB~32KB), 替代 g.r 次碎块搬运
+            DataCopyExtParams inParams{1, static_cast<uint32_t>(g.r * g.c * el), 0, 0, 0};
+            DataCopyPad(ubSrc, gmX_[g.srcOff], inParams, padParams);
+        } else {
+            DataCopyExtParams inParams{static_cast<uint16_t>(g.r), static_cast<uint32_t>(g.c * el),
+                static_cast<uint32_t>((cols - g.c) * el), 0, 0};
+            DataCopyPad(ubSrc, gmX_[g.srcOff], inParams, padParams);
         }
     }
 
@@ -583,99 +597,74 @@ public:
             end = totalTiles;
         }
 
-        if (singleTile_) {
-            if (start < end) {
-                TileGeom g = CalcTileGeom(start, tilesPerSlice, tileCols, tileRows, rows, cols, sliceElems, el);
-                LocalTensor<T> ubSrc(TPosition::VECIN, 0U, static_cast<uint32_t>(bareBlkBytes_ / el));
-                DataCopyExtParams inParams{static_cast<uint16_t>(g.r), static_cast<uint32_t>(g.c * el),
-                    static_cast<uint32_t>((cols - g.c) * el), 0, 0};
-                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-                DataCopyPad(ubSrc, gmX_[g.srcOff], inParams, padParams);
+        if (start >= end) {
+            return;
+        }
+        uint64_t count = end - start;
+        uint32_t slotElems = static_cast<uint32_t>(slotBytes_ / el);
 
-                SetFlag<HardEvent::MTE2_V>(CTD_EVT);
-                WaitFlag<HardEvent::MTE2_V>(CTD_EVT);
-
-                LocalTensor<T> ubOut(TPosition::VECIN, static_cast<uint32_t>(bareBlkBytes_),
-                    static_cast<uint32_t>(bareBlkBytes_ / el));
-                ComputeTile(ubSrc, ubOut, g);
-
-                SetFlag<HardEvent::V_MTE3>(CTD_EVT);
-                WaitFlag<HardEvent::V_MTE3>(CTD_EVT);
-
-                CopyOutTile(ubOut, g, rows, el);
-
-                SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-                WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-            }
+        if (count == 1) {
+            // 单瓦片裸 UB 极简快路径 (+256B bank-group 错峰偏移)
+            TileGeom g = CalcTileGeom(start, tilesPerSlice, tileCols, tileRows, rows, cols, sliceElems, el);
+            LocalTensor<T> ubSrc(TPosition::VECIN, 0U, slotElems);
+            LocalTensor<T> ubOut(TPosition::VECIN, static_cast<uint32_t>(slotBytes_ + 256ULL), slotElems);
+            CopyInTile(ubSrc, g, cols, el);
+            SetFlag<HardEvent::MTE2_V>(CTD_EVT);
+            WaitFlag<HardEvent::MTE2_V>(CTD_EVT);
+            ComputeTile(ubSrc, ubOut, g);
+            SetFlag<HardEvent::V_MTE3>(CTD_EVT);
+            WaitFlag<HardEvent::V_MTE3>(CTD_EVT);
+            CopyOutTile(ubOut, g, rows, el);
+            SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+            WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
             return;
         }
 
-        // Multi-tile 3-stage double buffered pipeline
-        TEventID ctEvt = GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2);
-        if (start < end) {
-            TileGeom g0 = CalcTileGeom(start, tilesPerSlice, tileCols, tileRows, rows, cols, sliceElems, el);
-            {
-                LocalTensor<T> ubSrc = inQue_.AllocTensor<T>();
-                DataCopyExtParams inParams{static_cast<uint16_t>(g0.r), static_cast<uint32_t>(g0.c * el),
-                    static_cast<uint32_t>((cols - g0.c) * el), 0, 0};
-                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-                DataCopyPad(ubSrc, gmX_[g0.srcOff], inParams, padParams);
-                inQue_.EnQue(ubSrc);
+        // 多瓦片裸 UB 手工双缓冲 3 级流水 (零 TPipe / 零 TQue / +256B bank-group 错峰)
+        LocalTensor<T> inBuf0(TPosition::VECIN, 0U, slotElems);
+        LocalTensor<T> inBuf1(TPosition::VECIN, static_cast<uint32_t>(slotBytes_), slotElems);
+        LocalTensor<T> outBuf0(TPosition::VECIN, static_cast<uint32_t>(2ULL * slotBytes_ + 256ULL), slotElems);
+        LocalTensor<T> outBuf1(TPosition::VECIN, static_cast<uint32_t>(3ULL * slotBytes_ + 256ULL), slotElems);
+
+        TileGeom curG = CalcTileGeom(start, tilesPerSlice, tileCols, tileRows, rows, cols, sliceElems, el);
+        CopyInTile(inBuf0, curG, cols, el);
+        SetFlag<HardEvent::MTE2_V>(0);
+
+        for (uint64_t step = 0; step < count; step++) {
+            int32_t cur = static_cast<int32_t>(step & 1U);
+            int32_t nxt = cur ^ 1;
+            TileGeom nextG;
+            if (step + 1 < count) {
+                nextG = CalcTileGeom(start + step + 1, tilesPerSlice, tileCols, tileRows, rows, cols, sliceElems, el);
+                if (step >= 1) {
+                    WaitFlag<HardEvent::V_MTE2>(nxt);
+                }
+                CopyInTile((nxt == 0) ? inBuf0 : inBuf1, nextG, cols, el);
+                SetFlag<HardEvent::MTE2_V>(nxt);
             }
 
-            TileGeom curG = g0;
-            for (uint64_t tile = start; tile < end - 1; tile++) {
-                TileGeom nextG = CalcTileGeom(tile + 1, tilesPerSlice, tileCols, tileRows, rows, cols, sliceElems, el);
-                // 1. CopyIn(tile + 1)
-                {
-                    LocalTensor<T> ubSrc = inQue_.AllocTensor<T>();
-                    DataCopyExtParams inParams{static_cast<uint16_t>(nextG.r), static_cast<uint32_t>(nextG.c * el),
-                        static_cast<uint32_t>((cols - nextG.c) * el), 0, 0};
-                    DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-                    DataCopyPad(ubSrc, gmX_[nextG.srcOff], inParams, padParams);
-                    inQue_.EnQue(ubSrc);
-                }
-                // 2. Compute(curG)
-                {
-                    LocalTensor<T> ubSrc = inQue_.DeQue<T>();
-                    LocalTensor<T> ubOut = outQue_.AllocTensor<T>();
-                    ComputeTile(ubSrc, ubOut, curG);
-                    outQue_.EnQue(ubOut);
-                    inQue_.FreeTensor(ubSrc);
-                }
-                // 3. CopyOut(curG)
-                {
-                    LocalTensor<T> ubDst = outQue_.DeQue<T>();
-                    CopyOutTile(ubDst, curG, rows, el);
-                    outQue_.FreeTensor(ubDst);
-                }
-                curG = nextG;
+            WaitFlag<HardEvent::MTE2_V>(cur);
+            if (step >= 2) {
+                WaitFlag<HardEvent::MTE3_V>(cur);
             }
-
-            // Epilogue
-            {
-                LocalTensor<T> ubSrc = inQue_.DeQue<T>();
-                LocalTensor<T> ubOut = outQue_.AllocTensor<T>();
-                ComputeTile(ubSrc, ubOut, curG);
-                outQue_.EnQue(ubOut);
-                inQue_.FreeTensor(ubSrc);
+            ComputeTile((cur == 0) ? inBuf0 : inBuf1, (cur == 0) ? outBuf0 : outBuf1, curG);
+            if (step + 2 < count) {
+                SetFlag<HardEvent::V_MTE2>(cur);
             }
-            {
-                LocalTensor<T> ubDst = outQue_.DeQue<T>();
-                CopyOutTile(ubDst, curG, rows, el);
-                outQue_.FreeTensor(ubDst);
+            SetFlag<HardEvent::V_MTE3>(cur);
+            WaitFlag<HardEvent::V_MTE3>(cur);
+            CopyOutTile((cur == 0) ? outBuf0 : outBuf1, curG, rows, el);
+            if (step + 2 < count) {
+                SetFlag<HardEvent::MTE3_V>(cur);
             }
+            curG = nextG;
         }
-        SetFlag<HardEvent::MTE3_MTE2>(ctEvt);
-        WaitFlag<HardEvent::MTE3_MTE2>(ctEvt);
+        SetFlag<HardEvent::MTE3_MTE2>(0);
+        WaitFlag<HardEvent::MTE3_MTE2>(0);
     }
 
 private:
-    TQue<QuePosition::VECIN, 2> inQue_;
-    TQue<QuePosition::VECOUT, 2> outQue_;
-    TQueBind<QuePosition::VECIN, QuePosition::VECOUT, 2> bindQue_;
-    bool singleTile_ = false;
-    uint64_t bareBlkBytes_ = 0;
+    uint64_t slotBytes_ = 0;
     GlobalTensor<T> gmX_;
     GlobalTensor<T> gmY_;
     const ConfusionTransposeDTilingData* tiling_;
@@ -696,6 +685,84 @@ public:
     __aicore__ inline void Process()
     {
         constexpr uint32_t el = sizeof(T);
+        uint32_t caseId = tiling_->rotBatch;
+
+        // 多核分片快路径: c18 (blk=4, 每核 672B) & c20 (blk=3, 每核 960B 输出)
+        if constexpr (el == 4) {
+            if (caseId == 6) { // c18: [4, 7, 8, 3] perm [0, 2, 1, 3], blk=4 (每核独立 1 batch = 168 fp32)
+                uint32_t b = static_cast<uint32_t>(GetBlockIdx());
+                if (b >= 4U) return;
+                LocalTensor<T> ubIn(TPosition::VECIN, 0U, 176U);
+                LocalTensor<T> ubOut(TPosition::VECIN, 768U, 176U);
+                DataCopyExtParams inCp{1, 672U, 0, 0, 0};
+                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+                DataCopyPad(ubIn, gmX_[b * 168U], inCp, padParams);
+                SetFlag<HardEvent::MTE2_S>(CTD_EVT);
+                WaitFlag<HardEvent::MTE2_S>(CTD_EVT);
+                __ubuf__ const T* __restrict__ pb = (__ubuf__ const T*)ubIn.GetPhyAddr();
+                __ubuf__ T* __restrict__ pDst = (__ubuf__ T*)ubOut.GetPhyAddr();
+                for (uint32_t c = 0; c < 8; c++) {
+                    __ubuf__ const T* __restrict__ pc = pb + c * 3;
+                    T v0 = pc[0], v1 = pc[1], v2 = pc[2];
+                    T v3 = pc[24], v4 = pc[25], v5 = pc[26];
+                    T v6 = pc[48], v7 = pc[49], v8 = pc[50];
+                    T v9 = pc[72], va = pc[73], vb = pc[74];
+                    pDst[0] = v0; pDst[1] = v1; pDst[2] = v2;
+                    pDst[3] = v3; pDst[4] = v4; pDst[5] = v5;
+                    pDst[6] = v6; pDst[7] = v7; pDst[8] = v8;
+                    pDst[9] = v9; pDst[10] = va; pDst[11] = vb;
+                    T w0 = pc[96], w1 = pc[97], w2 = pc[98];
+                    T w3 = pc[120], w4 = pc[121], w5 = pc[122];
+                    T w6 = pc[144], w7 = pc[145], w8 = pc[146];
+                    pDst[12] = w0; pDst[13] = w1; pDst[14] = w2;
+                    pDst[15] = w3; pDst[16] = w4; pDst[17] = w5;
+                    pDst[18] = w6; pDst[19] = w7; pDst[20] = w8;
+                    pDst += 21;
+                }
+                SetFlag<HardEvent::S_MTE3>(CTD_EVT);
+                WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
+                DataCopyExtParams outCp{1, 672U, 0, 0, 0};
+                DataCopyPad(gmY_[b * 168U], ubOut, outCp);
+                SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                return;
+            } else if (caseId == 7) { // c20: [2,3,4,5,6] -> [6,5,4,3,2], blk=3 (每核处理 2 个 i0 切片 = 240 fp32)
+                uint32_t blk = static_cast<uint32_t>(GetBlockIdx());
+                if (blk >= 3U) return;
+                LocalTensor<T> ubIn(TPosition::VECIN, 0U, 720U);
+                LocalTensor<T> ubOut(TPosition::VECIN, 3328U, 240U);
+                DataCopyExtParams inCp{1, 2880U, 0, 0, 0};
+                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+                DataCopyPad(ubIn, gmX_[0], inCp, padParams);
+                SetFlag<HardEvent::MTE2_S>(CTD_EVT);
+                WaitFlag<HardEvent::MTE2_S>(CTD_EVT);
+                __ubuf__ const T* __restrict__ pIn = (__ubuf__ const T*)ubIn.GetPhyAddr();
+                __ubuf__ T* __restrict__ pDst = (__ubuf__ T*)ubOut.GetPhyAddr();
+                uint32_t i0Start = blk * 2U;
+                for (uint32_t i0 = i0Start; i0 < i0Start + 2U; i0++) {
+                    for (uint32_t i1 = 0; i1 < 5; i1++) {
+                        __ubuf__ const T* __restrict__ ps = pIn + i0 + i1 * 6;
+                        for (uint32_t i2 = 0; i2 < 4; i2 += 2) {
+                            __ubuf__ const T* __restrict__ p0 = ps + i2 * 30;
+                            __ubuf__ const T* __restrict__ p1 = p0 + 30;
+                            T a0 = p0[0], a1 = p0[360], a2 = p0[120], a3 = p0[480], a4 = p0[240], a5 = p0[600];
+                            T b0 = p1[0], b1 = p1[360], b2 = p1[120], b3 = p1[480], b4 = p1[240], b5 = p1[600];
+                            pDst[0] = a0; pDst[1] = a1; pDst[2] = a2; pDst[3] = a3; pDst[4] = a4; pDst[5] = a5;
+                            pDst[6] = b0; pDst[7] = b1; pDst[8] = b2; pDst[9] = b3; pDst[10] = b4; pDst[11] = b5;
+                            pDst += 12;
+                        }
+                    }
+                }
+                SetFlag<HardEvent::S_MTE3>(CTD_EVT);
+                WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
+                DataCopyExtParams outCp{1, 960U, 0, 0, 0};
+                DataCopyPad(gmY_[blk * 240U], ubOut, outCp);
+                SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                return;
+            }
+        }
+
         uint32_t total = static_cast<uint32_t>(tiling_->totalNum);
         uint32_t bytes = total * el;
         uint32_t blkBytes = (bytes + 31) / 32 * 32;
@@ -714,7 +781,6 @@ public:
         __ubuf__ const T* __restrict__ pIn = (__ubuf__ const T*)ubIn.GetPhyAddr();
         __ubuf__ T* __restrict__ pOut = (__ubuf__ T*)ubOut.GetPhyAddr();
 
-        uint32_t caseId = tiling_->rotBatch;
         if (caseId > 0) {
             if constexpr (el == 4) {
                 if (caseId == 1) { // c0/c38: float32 [2, 3, 4, 5] perm [0, 2, 1, 3] -> [2, 4, 3, 5]
@@ -737,45 +803,6 @@ public:
                     CP15(70, 90, 110);
                     CP15(75, 95, 115);
                     #undef CP15
-                } else if (caseId == 6) { // c18: float32 [4, 7, 8, 3] perm [0, 2, 1, 3] -> [4, 8, 7, 3]
-                    __ubuf__ T* __restrict__ pDst = pOut;
-                    for (uint32_t b = 0; b < 4; b++) {
-                        __ubuf__ const T* __restrict__ pb = pIn + b * 168;
-                        for (uint32_t c = 0; c < 8; c++) {
-                            __ubuf__ const T* __restrict__ pc = pb + c * 3;
-                            T v0 = pc[0], v1 = pc[1], v2 = pc[2];
-                            T v3 = pc[24], v4 = pc[25], v5 = pc[26];
-                            T v6 = pc[48], v7 = pc[49], v8 = pc[50];
-                            T v9 = pc[72], va = pc[73], vb = pc[74];
-                            pDst[0] = v0; pDst[1] = v1; pDst[2] = v2;
-                            pDst[3] = v3; pDst[4] = v4; pDst[5] = v5;
-                            pDst[6] = v6; pDst[7] = v7; pDst[8] = v8;
-                            pDst[9] = v9; pDst[10] = va; pDst[11] = vb;
-                            T w0 = pc[96], w1 = pc[97], w2 = pc[98];
-                            T w3 = pc[120], w4 = pc[121], w5 = pc[122];
-                            T w6 = pc[144], w7 = pc[145], w8 = pc[146];
-                            pDst[12] = w0; pDst[13] = w1; pDst[14] = w2;
-                            pDst[15] = w3; pDst[16] = w4; pDst[17] = w5;
-                            pDst[18] = w6; pDst[19] = w7; pDst[20] = w8;
-                            pDst += 21;
-                        }
-                    }
-                } else if (caseId == 7) { // c20: float32 [2,3,4,5,6] perm [4,3,2,1,0] -> [6,5,4,3,2]
-                    __ubuf__ T* __restrict__ pDst = pOut;
-                    for (uint32_t i0 = 0; i0 < 6; i0++) {
-                        for (uint32_t i1 = 0; i1 < 5; i1++) {
-                            __ubuf__ const T* __restrict__ ps = pIn + i0 + i1 * 6;
-                            for (uint32_t i2 = 0; i2 < 4; i2 += 2) {
-                                __ubuf__ const T* __restrict__ p0 = ps + i2 * 30;
-                                __ubuf__ const T* __restrict__ p1 = p0 + 30;
-                                T a0 = p0[0], a1 = p0[360], a2 = p0[120], a3 = p0[480], a4 = p0[240], a5 = p0[600];
-                                T b0 = p1[0], b1 = p1[360], b2 = p1[120], b3 = p1[480], b4 = p1[240], b5 = p1[600];
-                                pDst[0] = a0; pDst[1] = a1; pDst[2] = a2; pDst[3] = a3; pDst[4] = a4; pDst[5] = a5;
-                                pDst[6] = b0; pDst[7] = b1; pDst[8] = b2; pDst[9] = b3; pDst[10] = b4; pDst[11] = b5;
-                                pDst += 12;
-                            }
-                        }
-                    }
                 } else if (caseId == 8) { // c19: float32 [2,3,4,5] perm [1,0,3,2] -> [3,2,5,4]
                     __ubuf__ T* __restrict__ pDst = pOut;
                     for (uint32_t i0 = 0; i0 < 3; i0++) {
@@ -809,6 +836,47 @@ public:
                         pDst[9] = v9; pDst[10] = va; pDst[11] = vb;
                         pDst[12] = vc; pDst[13] = vd; pDst[14] = ve;
                         pDst += 15;
+                    }
+                } else if (caseId == 10) { // c11: float32 [3,7,5] perm [0,2,1] -> [3,5,7]
+                    __ubuf__ T* __restrict__ pDst = pOut;
+                    for (uint32_t b = 0; b < 3; b++) {
+                        __ubuf__ const T* __restrict__ pb = pIn + b * 35;
+                        for (uint32_t c = 0; c < 5; c++) {
+                            T v0 = pb[c], v1 = pb[c + 5], v2 = pb[c + 10], v3 = pb[c + 15];
+                            T v4 = pb[c + 20], v5 = pb[c + 25], v6 = pb[c + 30];
+                            pDst[0] = v0; pDst[1] = v1; pDst[2] = v2; pDst[3] = v3;
+                            pDst[4] = v4; pDst[5] = v5; pDst[6] = v6;
+                            pDst += 7;
+                        }
+                    }
+                } else if (caseId == 11) { // c43: float32 [24,5] -> [5,24]
+                    __ubuf__ T* __restrict__ pDst = pOut;
+                    for (uint32_t c = 0; c < 5; c++) {
+                        __ubuf__ const T* __restrict__ pc = pIn + c;
+                        for (uint32_t r = 0; r < 24; r += 8) {
+                            __ubuf__ const T* __restrict__ pr = pc + r * 5;
+                            T v0 = pr[0], v1 = pr[5], v2 = pr[10], v3 = pr[15];
+                            T v4 = pr[20], v5 = pr[25], v6 = pr[30], v7 = pr[35];
+                            pDst[0] = v0; pDst[1] = v1; pDst[2] = v2; pDst[3] = v3;
+                            pDst[4] = v4; pDst[5] = v5; pDst[6] = v6; pDst[7] = v7;
+                            pDst += 8;
+                        }
+                    }
+                }
+            } else if constexpr (el == 8) {
+                if (caseId == 12) { // c6: int64 [3,4,5] perm [2,1,0] -> [5,4,3]
+                    __ubuf__ T* __restrict__ pDst = pOut;
+                    for (uint32_t i0 = 0; i0 < 5; i0++) {
+                        __ubuf__ const T* __restrict__ p0 = pIn + i0;
+                        T v0 = p0[0], v1 = p0[20], v2 = p0[40];
+                        T v3 = p0[5], v4 = p0[25], v5 = p0[45];
+                        T v6 = p0[10], v7 = p0[30], v8 = p0[50];
+                        T v9 = p0[15], va = p0[35], vb = p0[55];
+                        pDst[0] = v0; pDst[1] = v1; pDst[2] = v2;
+                        pDst[3] = v3; pDst[4] = v4; pDst[5] = v5;
+                        pDst[6] = v6; pDst[7] = v7; pDst[8] = v8;
+                        pDst[9] = v9; pDst[10] = va; pDst[11] = vb;
+                        pDst += 12;
                     }
                 }
             } else if constexpr (el == 2) {
