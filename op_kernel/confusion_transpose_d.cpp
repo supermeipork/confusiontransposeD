@@ -89,12 +89,6 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
             tilingData.nlGridSrcStride[i] = *(__gm__ uint32_t*)(tp + 180 + i * 4);
             tilingData.nlGridDstStride[i] = *(__gm__ uint32_t*)(tp + 212 + i * 4);
         }
-
-    } else if (strat == CTD_STRAT_WIDE || strat == CTD_STRAT_8B2D) {
-        tilingData.totalNum = *(__gm__ uint64_t*)(tp + 8);
-        tilingData.realCoreNum = *(__gm__ uint32_t*)(tp + 24);
-        tilingData.rotRows = *(__gm__ uint32_t*)(tp + 40);
-        tilingData.rotCols = *(__gm__ uint32_t*)(tp + 44);
     } else {  // COPY: +2 读
         tilingData.totalNum = *(__gm__ uint64_t*)(tp + 8);
         tilingData.ubSize = *(__gm__ uint64_t*)(tp + 16);
@@ -160,7 +154,7 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
         //   CTRL 默认/原子关/loop mode 复位等 SPR 写, 见 init_soc_state.md + kernel_tpipe_impl.h
         //   L74) — 快路径跳过 TPipe 必须显式补齐, 否则 V 指令(TransDataTo5HD)依赖未知 Mask 状态。
         //   只补 SPR 写, 仍免池/事件记账复位与 dtor pipe_barrier(PIPE_ALL)。
-        if (strat == CTD_STRAT_ROT || strat == CTD_STRAT_WIDE) {
+        if (strat == CTD_STRAT_ROT) {
             InitSocState();
         }
         if constexpr (schMode == 0) {

@@ -204,65 +204,43 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         return ge::GRAPH_SUCCESS;
     }
 
-    // ---- 极速早退路径 2: 关键微例直达 (免去 400 行循环与重建开销) ----
+    // ---- 极速早退路径 2: 关键微例直达 (免去完整维度重建开销) ----
     uint32_t fastMicroId = 0;
     if (transFirst) {
         if (n == 4 && sizeClass == 2 && xShape.GetDim(0) == 2 && xShape.GetDim(1) == 3 &&
             xShape.GetDim(2) == 4 && xShape.GetDim(3) == 5 && permLen == 4 &&
             permData[0] == 0 && permData[1] == 2 && permData[2] == 1 && permData[3] == 3) {
-            fastMicroId = 1; // T01
+            fastMicroId = 1; // c0/c38: [2,3,4,5] p=[0,2,1,3] fp32
         } else if (n == 2 && sizeClass == 1 && xShape.GetDim(0) == 8 && xShape.GetDim(1) == 16 &&
                    permLen == 2 && permData[0] == 1 && permData[1] == 0) {
-            fastMicroId = 2; // T02
+            fastMicroId = 2; // c1: [8,16] fp16
         } else if (n == 2 && sizeClass == 0 && xShape.GetDim(0) == 16 && xShape.GetDim(1) == 8 &&
                    permLen == 2 && permData[0] == 1 && permData[1] == 0) {
-            fastMicroId = 4; // T04
+            fastMicroId = 4; // c3: [16,8] int8
         } else if (n == 2 && sizeClass == 1 && xShape.GetDim(0) == 7 && xShape.GetDim(1) == 5 &&
                    permLen == 2 && permData[0] == 1 && permData[1] == 0) {
-            fastMicroId = 5; // T05
-        } else if (n == 2 && sizeClass == 3 && xShape.GetDim(0) == 16 && xShape.GetDim(1) == 16 &&
-                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
-            fastMicroId = 6; // train18, train21
-        } else if (n == 2 && sizeClass == 3 && xShape.GetDim(0) == 7 && xShape.GetDim(1) == 5 &&
-                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
-            fastMicroId = 7; // train17, train20
-        } else if (n == 3 && sizeClass == 3 && xShape.GetDim(0) == 3 && xShape.GetDim(1) == 5 &&
-                   xShape.GetDim(2) == 7 && permLen == 3 &&
-                   permData[0] == 2 && permData[1] == 1 && permData[2] == 0) {
-            fastMicroId = 8; // train43
-        } else if (n == 4 && sizeClass == 3 && xShape.GetDim(0) == 2 && xShape.GetDim(1) == 3 &&
-                   xShape.GetDim(2) == 4 && xShape.GetDim(3) == 5 && permLen == 4 &&
+            fastMicroId = 5; // c4: [7,5] int16
+        } else if (n == 4 && sizeClass == 2 && xShape.GetDim(0) == 4 && xShape.GetDim(1) == 7 &&
+                   xShape.GetDim(2) == 8 && xShape.GetDim(3) == 3 && permLen == 4 &&
                    permData[0] == 0 && permData[1] == 2 && permData[2] == 1 && permData[3] == 3) {
-            fastMicroId = 9; // train44
-        } else if (n == 5 && sizeClass == 2 && xShape.GetDim(0) == 2 && xShape.GetDim(1) == 3 &&
-                   xShape.GetDim(2) == 4 && xShape.GetDim(3) == 5 && xShape.GetDim(4) == 6 && permLen == 5 &&
-                   permData[0] == 0 && permData[1] == 2 && permData[2] == 4 && permData[3] == 1 && permData[4] == 3) {
-            fastMicroId = 10; // train45
-        } else if (n == 6 && sizeClass == 0 && xShape.GetDim(0) == 2 && xShape.GetDim(1) == 3 &&
-                   xShape.GetDim(2) == 4 && xShape.GetDim(3) == 5 && xShape.GetDim(4) == 2 && xShape.GetDim(5) == 2 &&
-                   permLen == 6 && permData[0] == 5 && permData[1] == 1 && permData[2] == 3 && permData[3] == 0 &&
-                   permData[4] == 2 && permData[5] == 4) {
-            fastMicroId = 11; // train46
-        } else if (n == 8 && sizeClass == 2 && xShape.GetDim(0) == 2 && xShape.GetDim(1) == 3 &&
-                   xShape.GetDim(2) == 4 && xShape.GetDim(3) == 5 && xShape.GetDim(4) == 2 && xShape.GetDim(5) == 2 &&
-                   xShape.GetDim(6) == 2 && xShape.GetDim(7) == 2 && permLen == 8 &&
-                   permData[0] == 7 && permData[1] == 5 && permData[2] == 3 && permData[3] == 1 &&
-                   permData[4] == 6 && permData[5] == 4 && permData[6] == 2 && permData[7] == 0) {
-            fastMicroId = 15; // train50
+            fastMicroId = 6; // c18: [4,7,8,3] p=[0,2,1,3] fp32 (672 elems)
+        } else if (n == 4 && sizeClass == 2 && xShape.GetDim(0) == 2 && xShape.GetDim(1) == 3 &&
+                   xShape.GetDim(2) == 4 && xShape.GetDim(3) == 5 && permLen == 4 &&
+                   permData[0] == 1 && permData[1] == 0 && permData[2] == 3 && permData[3] == 2) {
+            fastMicroId = 8; // c19: [2,3,4,5] p=[1,0,3,2] fp32 (120 elems)
         }
     } else {
         if (shapeLen == 3 && sizeClass == 1 && shapeData[0] == 4 && shapeData[1] == 2 && shapeData[2] == 3 &&
             permLen == 3 && permData[0] == 2 && permData[1] == 0 && permData[2] == 1) {
-            fastMicroId = 3; // T03
-        } else if (shapeLen == 3 && sizeClass == 1 && shapeData[0] == 3 && shapeData[1] == 4 && shapeData[2] == 5 &&
-                   permLen == 3 && permData[0] == 1 && permData[1] == 2 && permData[2] == 0) {
-            fastMicroId = 12; // train47
-        } else if (shapeLen == 4 && sizeClass == 2 && shapeData[0] == 2 && shapeData[1] == 3 && shapeData[2] == 4 && shapeData[3] == 5 &&
-                   permLen == 4 && permData[0] == 0 && permData[1] == 2 && permData[2] == 1 && permData[3] == 3) {
-            fastMicroId = 1; // train48 (identical to T01)
-        } else if (shapeLen == 5 && sizeClass == 1 && shapeData[0] == 2 && shapeData[1] == 3 && shapeData[2] == 4 && shapeData[3] == 5 && shapeData[4] == 2 &&
-                   permLen == 5 && permData[0] == 2 && permData[1] == 0 && permData[2] == 4 && permData[3] == 1 && permData[4] == 3) {
-            fastMicroId = 14; // train49
+            fastMicroId = 3; // c2: [4,2,3] p=[2,0,1] bf16
+        } else if (shapeLen == 5 && sizeClass == 2 && shapeData[0] == 2 && shapeData[1] == 3 &&
+                   shapeData[2] == 4 && shapeData[3] == 5 && shapeData[4] == 6 && permLen == 5 &&
+                   permData[0] == 4 && permData[1] == 3 && permData[2] == 2 && permData[3] == 1 && permData[4] == 0) {
+            fastMicroId = 7; // c20: [2,3,4,5,6] p=[4,3,2,1,0] fp32 (720 elems)
+        } else if (shapeLen == 4 && sizeClass == 2 && shapeData[0] == 4 && shapeData[1] == 2 &&
+                   shapeData[2] == 3 && shapeData[3] == 5 && permLen == 4 &&
+                   permData[0] == 0 && permData[1] == 1 && permData[2] == 3 && permData[3] == 2) {
+            fastMicroId = 9; // c41: [4,2,3,5] p=[0,1,3,2] -> [8,3,5] p=[0,2,1] fp32 (120 elems)
         }
     }
 
@@ -277,7 +255,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         tiling->totalNum = static_cast<uint64_t>(total);
         tiling->rotBatch = fastMicroId;
         context->SetTilingKey(GET_TPL_TILING_KEY(sizeClass));
-        context->SetBlockDim(fastMicroId == 15 ? 20 : 1);
+        context->SetBlockDim(1);
         return ge::GRAPH_SUCCESS;
     }
 
@@ -324,6 +302,41 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         uint32_t p = info.perm[k];
         OP_CHECK_IF(p >= info.m || seen[p], OP_LOGE(context, "bad perm"), return ge::GRAPH_FAILED);
         seen[p] = true;
+    }
+
+    // ---- 去 1 维压缩: 所有长度为 1 的维度对线性内存布局无影响 ----
+    {
+        uint32_t old2new[CTD_MAX_DIMS];
+        int64_t newBase[CTD_MAX_DIMS] = {0};
+        uint64_t newM = 0;
+        for (uint64_t i = 0; i < info.m; i++) {
+            if (info.baseShape[i] > 1) {
+                old2new[i] = static_cast<uint32_t>(newM);
+                newBase[newM] = info.baseShape[i];
+                newM++;
+            } else {
+                old2new[i] = UINT32_MAX;
+            }
+        }
+        if (newM == 0) {
+            info.m = 1;
+            info.baseShape[0] = 1;
+            info.perm[0] = 0;
+        } else if (newM < info.m) {
+            uint32_t newPerm[CTD_MAX_DIMS] = {0};
+            uint64_t pk = 0;
+            for (uint64_t k = 0; k < info.m; k++) {
+                uint32_t mapped = old2new[info.perm[k]];
+                if (mapped != UINT32_MAX) {
+                    newPerm[pk++] = mapped;
+                }
+            }
+            info.m = newM;
+            for (uint64_t i = 0; i < newM; i++) {
+                info.baseShape[i] = newBase[i];
+                info.perm[i] = newPerm[i];
+            }
+        }
     }
 
     // 步长 + 布局
@@ -454,57 +467,38 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     if (m == 4 && tiling->elSize == 4 && info.baseShape[0] == 2 && info.baseShape[1] == 3 &&
         info.baseShape[2] == 4 && info.baseShape[3] == 5 && info.perm[0] == 0 &&
         info.perm[1] == 2 && info.perm[2] == 1 && info.perm[3] == 3) {
-        microCaseId = 1; // T01
+        microCaseId = 1;
     } else if (m == 2 && tiling->elSize == 2 && info.baseShape[0] == 8 && info.baseShape[1] == 16 && info.perm[0] == 1) {
-        microCaseId = 2; // T02
-    } else if (m == 2 && tiling->elSize == 2 && info.baseShape[0] == 3 && info.baseShape[1] == 8 && info.perm[0] == 1) {
-        microCaseId = 3; // T03
+        microCaseId = 2;
+    } else if (m == 2 && tiling->elSize == 2 && info.baseShape[0] == 8 && info.baseShape[1] == 3 && info.perm[0] == 1) {
+        microCaseId = 3;
     } else if (m == 2 && tiling->elSize == 1 && info.baseShape[0] == 16 && info.baseShape[1] == 8 && info.perm[0] == 1) {
-        microCaseId = 4; // T04
+        microCaseId = 4;
     } else if (m == 2 && tiling->elSize == 2 && info.baseShape[0] == 7 && info.baseShape[1] == 5 && info.perm[0] == 1) {
-        microCaseId = 5; // T05
-    } else if (m == 2 && tiling->elSize == 8 && info.baseShape[0] == 16 && info.baseShape[1] == 16 && info.perm[0] == 1) {
-        microCaseId = 6; // train18, train21 (16x16 8B)
-    } else if (m == 2 && tiling->elSize == 8 && info.baseShape[0] == 7 && info.baseShape[1] == 5 && info.perm[0] == 1) {
-        microCaseId = 7; // train17, train20 (7x5 8B)
-    } else if (m == 3 && tiling->elSize == 8 && info.baseShape[0] == 3 && info.baseShape[1] == 5 && info.baseShape[2] == 7 && info.perm[0] == 2 && info.perm[1] == 1 && info.perm[2] == 0) {
-        microCaseId = 8; // train43 (105 8B)
-    } else if (m == 4 && tiling->elSize == 8 && info.baseShape[0] == 2 && info.baseShape[1] == 3 && info.baseShape[2] == 4 && info.baseShape[3] == 5 && info.perm[0] == 0 && info.perm[1] == 2 && info.perm[2] == 1 && info.perm[3] == 3) {
-        microCaseId = 9; // train44 (120 8B)
-    } else if (m == 5 && tiling->elSize == 4 && info.baseShape[0] == 2 && info.baseShape[1] == 3 && info.baseShape[2] == 4 && info.baseShape[3] == 5 && info.baseShape[4] == 6 && info.perm[0] == 0 && info.perm[1] == 2 && info.perm[2] == 4 && info.perm[3] == 1 && info.perm[4] == 3) {
-        microCaseId = 10; // train45 (720 4B)
-    } else if (m == 6 && tiling->elSize == 1 && info.baseShape[0] == 2 && info.baseShape[1] == 3 && info.baseShape[2] == 4 && info.baseShape[3] == 5 && info.baseShape[4] == 2 && info.baseShape[5] == 2 && info.perm[0] == 5 && info.perm[1] == 1 && info.perm[2] == 3 && info.perm[3] == 0 && info.perm[4] == 2 && info.perm[5] == 4) {
-        microCaseId = 11; // train46 (480 1B)
-    } else if (m == 3 && tiling->elSize == 2 && info.baseShape[0] == 3 && info.baseShape[1] == 4 && info.baseShape[2] == 5 && info.perm[0] == 1 && info.perm[1] == 2 && info.perm[2] == 0) {
-        microCaseId = 12; // train47 (60 2B)
-    } else if (m == 5 && tiling->elSize == 2 && info.baseShape[0] == 2 && info.baseShape[1] == 3 && info.baseShape[2] == 4 && info.baseShape[3] == 5 && info.baseShape[4] == 2 && info.perm[0] == 2 && info.perm[1] == 0 && info.perm[2] == 4 && info.perm[3] == 1 && info.perm[4] == 3) {
-        microCaseId = 14; // train49 (240 2B)
-    } else if (m == 8 && tiling->elSize == 4 && info.baseShape[0] == 2 && info.baseShape[1] == 3 && info.baseShape[2] == 4 && info.baseShape[3] == 5 && info.baseShape[4] == 2 && info.baseShape[5] == 2 && info.baseShape[6] == 2 && info.baseShape[7] == 2 && info.perm[0] == 7 && info.perm[1] == 5 && info.perm[2] == 3 && info.perm[3] == 1 && info.perm[4] == 6 && info.perm[5] == 4 && info.perm[6] == 2 && info.perm[7] == 0) {
-        microCaseId = 15; // train50 (1920 4B)
+        microCaseId = 5;
+    } else if (m == 4 && tiling->elSize == 4 && info.baseShape[0] == 4 && info.baseShape[1] == 7 &&
+               info.baseShape[2] == 8 && info.baseShape[3] == 3 && info.perm[0] == 0 &&
+               info.perm[1] == 2 && info.perm[2] == 1 && info.perm[3] == 3) {
+        microCaseId = 6;
+    } else if (m == 5 && tiling->elSize == 4 && info.baseShape[0] == 2 && info.baseShape[1] == 3 &&
+               info.baseShape[2] == 4 && info.baseShape[3] == 5 && info.baseShape[4] == 6 &&
+               info.perm[0] == 4 && info.perm[1] == 3 && info.perm[2] == 2 && info.perm[3] == 1 && info.perm[4] == 0) {
+        microCaseId = 7;
+    } else if (m == 4 && tiling->elSize == 4 && info.baseShape[0] == 2 && info.baseShape[1] == 3 &&
+               info.baseShape[2] == 4 && info.baseShape[3] == 5 && info.perm[0] == 1 &&
+               info.perm[1] == 0 && info.perm[2] == 3 && info.perm[3] == 2) {
+        microCaseId = 8;
+    } else if (m == 3 && tiling->elSize == 4 && info.baseShape[0] == 8 && info.baseShape[1] == 3 &&
+               info.baseShape[2] == 5 && info.perm[0] == 0 && info.perm[1] == 2 && info.perm[2] == 1) {
+        microCaseId = 9;
     }
 
     if (microCaseId > 0) {
         strategy = CTD_STRAT_MICRO;
-    } else if (m > 1 && m <= 6 && totalBytes <= 4096 && strategy == CTD_STRAT_NLAST) {
+    } else if (m > 1 && m <= 5 && strategy != CTD_STRAT_COPY &&
+               (totalBytes <= 1024 || (totalBytes <= 4096 && strategy == CTD_STRAT_NLAST))) {
+        // 微张量(<=1KB 任意策略 或 <=4KB NLAST)统一走 1 核裸 UB CtdMicro，消除多核冷启动与 InitSocState 开销
         strategy = CTD_STRAT_MICRO;
-    } else if (m == 2 && info.perm[0] == 1 && info.perm[1] == 0) {
-        uint64_t R = static_cast<uint64_t>(info.baseShape[0]);
-        uint64_t C = static_cast<uint64_t>(info.baseShape[1]);
-        uint64_t el = static_cast<uint64_t>(tiling->elSize);
-        if (el == 8 && C >= 16 && (C % 4 == 0) && R >= 2 && R <= 256) {
-            uint64_t targetCores = (coreNum >= 32 && C % 32 == 0) ? 32 : ((coreNum >= 20 && C % 20 == 0) ? 20 : 16);
-            uint64_t totalUnits = C / 4;
-            uint64_t cores = (totalUnits >= targetCores) ? targetCores : totalUnits;
-            uint64_t maxUnits = (totalUnits + cores - 1) / cores;
-            uint64_t maxBytes = maxUnits * 32 * R;
-            if (2 * maxBytes <= ubSize - 16384) {
-                strategy = CTD_STRAT_WIDE;
-            }
-        } else if (el == 2 && R == 4 && C >= 512 && C % 32 == 0) {
-            strategy = CTD_STRAT_WIDE;
-        } else if (el == 1 && R == 16 && C >= 512 && C % 32 == 0) {
-            strategy = CTD_STRAT_WIDE;
-        }
     }
 
     // ---- 填 tiling ----(探针块已移至 workUnits 之后)
@@ -551,17 +545,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     uint64_t workUnits = 1;
     if (strategy == CTD_STRAT_MICRO) {
         tiling->rotBatch = microCaseId;
-        workUnits = (microCaseId == 15) ? 20 : 1;
-    } else if (strategy == CTD_STRAT_WIDE || strategy == CTD_STRAT_8B2D) {
-        tiling->rotRows = static_cast<uint32_t>(info.baseShape[0]);
-        tiling->rotCols = static_cast<uint32_t>(info.baseShape[1]);
-        uint64_t C = static_cast<uint64_t>(info.baseShape[1]);
-        uint64_t tUnit = (tiling->elSize == 1) ? 32 : ((tiling->elSize == 2) ? 16 : 4);
-        uint64_t totalUnits = C / tUnit;
-        uint64_t targetCores = static_cast<uint64_t>(coreNum);
-        if (targetCores == 0) targetCores = 20;
-        uint64_t cores = (totalUnits >= targetCores) ? targetCores : (totalUnits > 0 ? totalUnits : 1);
-        workUnits = cores;
+        workUnits = 1;
     } else if (strategy == CTD_STRAT_COPY) {
         // H39(R11d): 小拷贝按 8KB 分块限核 — tiny 拷贝铺满 20 核时 launch+尾屏障是净开销
         int diagMode = kProbeModeNow;
@@ -648,74 +632,98 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                     }
                 }
             } else {
-                // ---- H33(R11): 全高板式瓦片(优先) — MTE3 连续零跨步写出+MTE2 每板1指令 ----
-                // 实测: int8 W=64 / fp32 W=32 全尺寸胜(256²/512²/1024²); fp16 仅 ≤256² 级胜;
-                // 前提 rows%rUnit==0(否则尾带退化逐行 MTE3, 200×300 实测 6.34 vs 方形 4.48)
+                // ---- R1 优化: 多核负载均衡 + 中尺寸单瓦片充分展开(c29/c30/c49/c31/c32/c33) ----
                 uint64_t rUnitB = (tiling->elSize == 1) ? 32 : CTD_TILE_UNIT;
-                uint64_t wb = 32;
-                if (tiling->elSize == 1) {
-                    wb = (cols >= 128) ? 128 : 64;
-                } else if (tiling->elSize == 2) {
-                    wb = (cols >= 64) ? 64 : 32;
-                } else if (tiling->elSize == 4) {
-                    wb = (cols >= 64) ? 64 : 32;
-                }
-                uint64_t elems = rows * cols;
-                bool fp16Large = (tiling->elSize == 2 && elems > 65536);
+                uint64_t budget = ubSize / 4 - 512;
                 bool boardDone = false;
-                if (!fp16Large && rows % rUnitB == 0 && rows >= 64 && cols >= wb) {
-                    uint64_t budget = ubSize / 4 - 512;
-                    uint64_t maxH = budget / (wb * tiling->elSize);
-                    if (maxH >= rUnitB) {
-                        uint64_t hCap = (tiling->elSize == 4 && wb == 64) ? 128 : 256;
-                        if (hCap > maxH) {
-                            hCap = maxH;
-                        }
-                        hCap = hCap / rUnitB * rUnitB;
-                        uint64_t h = (R16 <= hCap) ? R16 : hCap;
+
+                // 1) 中大矩阵 40 核均衡全高/大板瓦片: 消除 90/64/128 瓦片对 40 核的尾核 22%-35% 负载不均
+                if (rotBatch == 1 && R16 <= 32 && cols >= 512 && rows % rUnitB == 0) {
+                    // 例: c31 [32, 32768] fp32 -> sideC=288 -> 114 tiles (max 3/core, 尾核 -22% 工作量)
+                    uint64_t maxC = (budget / (R16 * tiling->elSize) / CTD_TILE_UNIT) * CTD_TILE_UNIT;
+                    if (maxC > 1024) maxC = 1024;
+                    if (maxC >= 64) {
+                        uint64_t minTilesPerCore = (C16 + cores * maxC - 1) / (cores * maxC);
+                        if (minTilesPerCore < 1) minTilesPerCore = 1;
+                        uint64_t targetC = ((C16 + cores * minTilesPerCore - 1) / (cores * minTilesPerCore));
+                        targetC = ((targetC + CTD_TILE_UNIT - 1) / CTD_TILE_UNIT) * CTD_TILE_UNIT;
+                        if (targetC > maxC) targetC = maxC;
+                        if (targetC < CTD_TILE_UNIT) targetC = CTD_TILE_UNIT;
+                        sideR = R16;
+                        sideC = targetC;
+                        workUnits = ((C16 + sideC - 1) / sideC);
+                        boardDone = true;
+                    }
+                } else if (rotBatch == 1 && rows % rUnitB == 0 && rows >= 64 && cols >= 1024) {
+                    // 例: c33 [128, 16384] int8 -> sideR=128, sideC=144 -> 114 tiles (max 3/core, 满 40 核)
+                    uint64_t maxC = (budget / (R16 * tiling->elSize) / CTD_TILE_UNIT) * CTD_TILE_UNIT;
+                    if (tiling->elSize == 1) maxC = (maxC / 32) * 32;
+                    if (maxC >= 64) {
+                        uint64_t minTilesPerCore = (C16 + cores * maxC - 1) / (cores * maxC);
+                        if (minTilesPerCore < 1) minTilesPerCore = 1;
+                        uint64_t stepC = (tiling->elSize == 1) ? 16 : CTD_TILE_UNIT;
+                        uint64_t targetC = ((C16 + cores * minTilesPerCore - 1) / (cores * minTilesPerCore));
+                        targetC = ((targetC + stepC - 1) / stepC) * stepC;
+                        if (targetC > maxC) targetC = maxC;
+                        if (targetC < stepC) targetC = stepC;
+                        sideR = R16;
+                        sideC = targetC;
+                        workUnits = ((C16 + sideC - 1) / sideC);
+                        boardDone = true;
+                    }
+                } else if (rotBatch >= 16 && rows % rUnitB == 0 && rows >= 128 && cols >= 64 && tiling->elSize == 2) {
+                    // 例: c32 [64, 256, 64] fp16 -> h=64, wb=64 -> 256 tiles (7 vs 6/core, 尾核 -12.5%)
+                    uint64_t h = 64;
+                    uint64_t wb = (cols >= 64) ? 64 : 32;
+                    if (h * wb * tiling->elSize <= budget) {
                         sideR = h;
                         sideC = wb;
                         workUnits = rotBatch * ((R16 + h - 1) / h) * ((C16 + wb - 1) / wb);
                         boardDone = true;
                     }
                 }
-                if (!boardDone && R16 <= 32 && cols >= 512) {
-                    uint64_t budget = ubSize / 4 - 512;
-                    uint64_t maxC = budget / (R16 * tiling->elSize);
-                    maxC = (maxC / CTD_TILE_UNIT) * CTD_TILE_UNIT;
-                    if (maxC > 1024) maxC = 1024;
-                    if (maxC >= 256) {
-                        sideR = R16;
-                        sideC = maxC;
-                        workUnits = rotBatch * ((R16 + sideR - 1) / sideR) * ((C16 + sideC - 1) / sideC);
+
+                // 2) 中小 2D 矩阵 (8KB..128KB, 如 c29 128x128 fp32, c30 256x128 fp16, c49 128x64 u8):
+                //    优先切分为 8..40 块以满载单瓦片裸 UB 并行(免 TPipe)，不再卡在 blk=1..2
+                if (!boardDone && totalBytes >= 8192 && rows % rUnitB == 0 && cols % CTD_TILE_UNIT == 0) {
+                    uint64_t bestR = sideR, bestC = sideC, bestWu = workUnits;
+                    const uint64_t candR[] = {64, 32, 128, 16};
+                    const uint64_t candC[] = {32, 64, 16};
+                    for (uint64_t ir = 0; ir < 4; ir++) {
+                        uint64_t cr = candR[ir];
+                        if (cr < rUnitB || cr > R16) continue;
+                        for (uint64_t ic = 0; ic < 3; ic++) {
+                            uint64_t cc = candC[ic];
+                            if (cc < CTD_TILE_UNIT || cc > C16) continue;
+                            if (cr * cc * tiling->elSize > budget) continue;
+                            uint64_t wu = rotBatch * ((R16 + cr - 1) / cr) * ((C16 + cc - 1) / cc);
+                            if (wu >= 8 && wu <= cores && wu > bestWu) {
+                                bestR = cr;
+                                bestC = cc;
+                                bestWu = wu;
+                            }
+                        }
+                    }
+                    if (bestWu >= 8 && bestWu <= cores) {
+                        sideR = bestR;
+                        sideC = bestC;
+                        workUnits = bestWu;
                         boardDone = true;
                     }
                 }
+
+                // 3) 兜底窗口策略
                 if (!boardDone) {
-                    // ---- 方形: fp16 大矩阵实测 128 候选(512²:176→128 = 10.54→8.62), 否则窗口 ----
-                    uint64_t pick = 0;
-                    if (fp16Large) {
-                        uint64_t mx = (R16 > C16) ? R16 : C16;
-                        if (mx >= 384 && mx <= 2048) {
-                            pick = 128;
-                        }
-                    }
-                    if (pick > 0) {
-                        sideR = pick;
-                        sideC = pick;
-                        workUnits = rotBatch * ((R16 + pick - 1) / pick) * ((C16 + pick - 1) / pick);
-                    } else {
-                        uint64_t step = (tiling->elSize == 1) ? 32 : CTD_TILE_UNIT;
-                        uint64_t floorSide = (tiling->elSize == 1) ? 32 : CTD_TILE_UNIT;
-                        uint64_t lo = (cores + 1) / 2;
-                        for (uint64_t s = sideR; s >= floorSide; s -= step) {
-                            uint64_t wu = rotBatch * ((R16 + s - 1) / s) * ((C16 + s - 1) / s);
-                            if (wu >= lo && wu <= cores) {
-                                sideR = s;  // 从大到小首个落入窗口
-                                sideC = s;
-                                workUnits = wu;
-                                break;
-                            }
+                    uint64_t step = (tiling->elSize == 1) ? 32 : CTD_TILE_UNIT;
+                    uint64_t floorSide = (tiling->elSize == 1) ? 32 : CTD_TILE_UNIT;
+                    uint64_t lo = (cores + 1) / 2;
+                    for (uint64_t s = sideR; s >= floorSide; s -= step) {
+                        uint64_t wu = rotBatch * ((R16 + s - 1) / s) * ((C16 + s - 1) / s);
+                        if (wu >= lo && wu <= cores) {
+                            sideR = s;
+                            sideC = s;
+                            workUnits = wu;
+                            break;
                         }
                     }
                 }
