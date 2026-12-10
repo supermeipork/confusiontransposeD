@@ -64,6 +64,26 @@ __aicore__ inline void CtdDecompose(uint64_t idx, const uint32_t extents[], uint
     }
 }
 
+// ============================== S0-Fast: 单核小恒等拷贝零栈直通 ==============================
+template <typename T>
+__aicore__ inline void CtdCopySingle(GM_ADDR x, GM_ADDR y, uint64_t bytes, uint64_t ubSize)
+{
+    constexpr uint64_t el = sizeof(T);
+    GlobalTensor<T> gmX;
+    GlobalTensor<T> gmY;
+    gmX.SetGlobalBuffer((__gm__ T*)x);
+    gmY.SetGlobalBuffer((__gm__ T*)y);
+    LocalTensor<T> ub(TPosition::VECIN, 0U, static_cast<uint32_t>(ubSize / 2 / el));
+    DataCopyExtParams cp{1, static_cast<uint32_t>(bytes), 0, 0, 0};
+    DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+    DataCopyPad(ub, gmX[0], cp, padParams);
+    SetFlag<HardEvent::MTE2_MTE3>(CTD_EVT);
+    WaitFlag<HardEvent::MTE2_MTE3>(CTD_EVT);
+    DataCopyPad(gmY[0], ub, cp);
+    SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+    WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+}
+
 // ============================== S0: 纯拷贝 ==============================
 // H38(R11): 弃 TQueBind(其事件链在小块拷贝上有病理开销, judge P1 恒等点 9.75µs vs ROT 4.9µs),
 // 改 TBuf 直通 + 手工事件对(MTE2_MTE3 装载→写出; MTE3_MTE2 覆写前等待, 尾块完成等待防坑#9)
@@ -363,41 +383,36 @@ private:
     uint64_t halfBytes_ = 0;
 };
 
-// ============================== S2: ROT slab 转置(全内联) ==============================
+// ============================== S2: ROT slab 转置(全内联, 零 264B 栈清零 + 零循环内除法) ==============================
+struct CtdRotArgs {
+    uint64_t ubSize;
+    uint32_t blkFactor;
+    uint32_t blkTailFactor;
+    uint32_t rotRows;
+    uint32_t rotCols;
+    uint32_t rotTileR;
+    uint32_t rotTileC;
+    uint32_t rotBatch;
+};
+
 template <typename T, uint32_t schMode>
 class CtdRot {
 public:
     struct TileGeom {
-        uint64_t r = 0;
-        uint64_t c = 0;
-        uint64_t r16 = 0;
-        uint64_t inRowBytes = 0;
-        uint64_t outRowBytes = 0;
-        uint64_t srcOff = 0;
-        uint64_t dstOff = 0;
+        uint64_t r;
+        uint64_t c;
+        uint64_t r16;
+        uint64_t inRowBytes;
+        uint64_t outRowBytes;
+        uint64_t srcOff;
+        uint64_t dstOff;
     };
 
-    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, const ConfusionTransposeDTilingData* t, TPipe* pipe)
-    {
-        (void)pipe;
-        tiling_ = t;
-        gmX_.SetGlobalBuffer((__gm__ T*)x);
-        gmY_.SetGlobalBuffer((__gm__ T*)y);
-        slotBytes_ = (t->ubSize / 4 - 512) & ~511ULL;
-        singleSlotBytes_ = (t->ubSize / 2 - 512) & ~511ULL;
-        uint64_t side = (t->rotTileR >= CTD_TILE_UNIT) ? t->rotTileR : CTD_TILE_UNIT;
-        uint64_t sideC = (t->rotTileC >= CTD_TILE_UNIT) ? t->rotTileC : CTD_TILE_UNIT;
-        tileR_ = side;
-        tileC_ = sideC;
-    }
-
-    __aicore__ inline TileGeom CalcTileGeom(uint64_t tile, uint64_t tilesPerSlice, uint64_t tileCols, uint64_t tileRows, uint64_t rows, uint64_t cols, uint64_t sliceElems, uint64_t el) const
+    __aicore__ inline TileGeom BuildGeom(uint64_t bIdx, uint64_t tr, uint64_t tc,
+                                         uint64_t tileCols, uint64_t tileRows,
+                                         uint64_t rows, uint64_t cols, uint64_t sliceElems, uint64_t el) const
     {
         TileGeom g;
-        uint64_t bIdx = tile / tilesPerSlice;
-        uint64_t ti = tile - bIdx * tilesPerSlice;
-        uint64_t tr = ti / tileCols;
-        uint64_t tc = ti % tileCols;
         uint64_t row0 = tr * tileR_;
         uint64_t col0 = tc * tileC_;
         if (tc + 1 == tileCols && tileCols > 1 && cols > tileC_) {
@@ -420,6 +435,20 @@ public:
         g.srcOff = bIdx * sliceElems + row0 * cols + col0;
         g.dstOff = bIdx * sliceElems + col0 * rows + row0;
         return g;
+    }
+
+    __aicore__ inline void StepCoords(uint64_t& bIdx, uint64_t& tr, uint64_t& tc,
+                                      uint64_t tileCols, uint64_t tileRows) const
+    {
+        tc++;
+        if (tc == tileCols) {
+            tc = 0;
+            tr++;
+            if (tr == tileRows) {
+                tr = 0;
+                bIdx++;
+            }
+        }
     }
 
     __aicore__ inline void ComputeTile(LocalTensor<T>& ubSrc, LocalTensor<T>& ubOut, const TileGeom& g)
@@ -605,13 +634,19 @@ public:
         }
     }
 
-    __aicore__ inline void Process()
+    __aicore__ inline void Run(GM_ADDR x, GM_ADDR y, const CtdRotArgs& ra)
     {
-        const ConfusionTransposeDTilingData* td = tiling_;
-        uint64_t rows = td->rotRows;
-        uint64_t cols = td->rotCols;
+        gmX_.SetGlobalBuffer((__gm__ T*)x);
+        gmY_.SetGlobalBuffer((__gm__ T*)y);
+        slotBytes_ = (ra.ubSize / 4 - 512) & ~511ULL;
+        singleSlotBytes_ = (ra.ubSize / 2 - 512) & ~511ULL;
+        tileR_ = (ra.rotTileR >= CTD_TILE_UNIT) ? ra.rotTileR : CTD_TILE_UNIT;
+        tileC_ = (ra.rotTileC >= CTD_TILE_UNIT) ? ra.rotTileC : CTD_TILE_UNIT;
+
+        uint64_t rows = ra.rotRows;
+        uint64_t cols = ra.rotCols;
         constexpr uint64_t el = sizeof(T);
-        uint64_t batch = (td->rotBatch > 0) ? td->rotBatch : 1;
+        uint64_t batch = (ra.rotBatch > 0) ? ra.rotBatch : 1;
         uint64_t rUnit = (el == 1) ? 32 : CTD_TILE_UNIT;
         uint64_t R16 = CtdRoundUp(rows, rUnit);
         uint64_t C16 = CtdRoundUp(cols, CTD_TILE_UNIT);
@@ -622,29 +657,49 @@ public:
         uint64_t sliceElems = rows * cols;
 
         uint64_t blockIdx = GetBlockIdx();
-        uint64_t start = blockIdx * td->blkFactor;
-        uint64_t num = td->blkFactor;
-        if (blockIdx < td->blkTailFactor) {
+        uint64_t start = blockIdx * ra.blkFactor;
+        uint64_t num = ra.blkFactor;
+        if (blockIdx < ra.blkTailFactor) {
             start += blockIdx;
             num += 1;
         } else {
-            start += td->blkTailFactor;
+            start += ra.blkTailFactor;
         }
         uint64_t end = start + num;
         if (end > totalTiles) {
             end = totalTiles;
         }
-
         if (start >= end) {
             return;
         }
         uint64_t count = end - start;
-        uint32_t slotElems = static_cast<uint32_t>(slotBytes_ / el);
+
+        // 仅在入口分解 1 次初始坐标 (batch==1 && tileRows==1 时零除法!)
+        uint64_t bIdx = 0;
+        uint64_t tr = 0;
+        uint64_t tc = 0;
+        if (batch == 1) {
+            if (tileRows == 1) {
+                tc = start;
+            } else if (tileCols == 1) {
+                tr = start;
+            } else {
+                tr = start / tileCols;
+                tc = start - tr * tileCols;
+            }
+        } else if (tilesPerSlice == 1) {
+            bIdx = start;
+        } else {
+            bIdx = start / tilesPerSlice;
+            uint64_t ti = start - bIdx * tilesPerSlice;
+            tr = ti / tileCols;
+            tc = ti - tr * tileCols;
+        }
 
         if (count == 1) {
             // 单瓦片裸 UB 2-slot 极简快路径 (支持单槽达 97KB + 256B bank-group 错峰偏移)
             uint32_t singleElems = static_cast<uint32_t>(singleSlotBytes_ / el);
-            TileGeom g = CalcTileGeom(start, tilesPerSlice, tileCols, tileRows, rows, cols, sliceElems, el);
+            TileGeom g = BuildGeom(bIdx, tr, tc, tileCols, tileRows, rows, cols, sliceElems, el);
             LocalTensor<T> ubSrc(TPosition::VECIN, 0U, singleElems);
             LocalTensor<T> ubOut(TPosition::VECIN, static_cast<uint32_t>(singleSlotBytes_ + 256ULL), singleElems);
             CopyInTile(ubSrc, g, cols, el);
@@ -659,13 +714,14 @@ public:
             return;
         }
 
-        // 多瓦片裸 UB 手工双缓冲 3 级流水 (零 TPipe / 零 TQue / +256B bank-group 错峰)
+        // 多瓦片裸 UB 手工双缓冲 3 级流水 (零 TPipe / 零 TQue / 零热循环除法 / +256B bank-group 错峰)
+        uint32_t slotElems = static_cast<uint32_t>(slotBytes_ / el);
         LocalTensor<T> inBuf0(TPosition::VECIN, 0U, slotElems);
         LocalTensor<T> inBuf1(TPosition::VECIN, static_cast<uint32_t>(slotBytes_), slotElems);
         LocalTensor<T> outBuf0(TPosition::VECIN, static_cast<uint32_t>(2ULL * slotBytes_ + 256ULL), slotElems);
         LocalTensor<T> outBuf1(TPosition::VECIN, static_cast<uint32_t>(3ULL * slotBytes_ + 256ULL), slotElems);
 
-        TileGeom curG = CalcTileGeom(start, tilesPerSlice, tileCols, tileRows, rows, cols, sliceElems, el);
+        TileGeom curG = BuildGeom(bIdx, tr, tc, tileCols, tileRows, rows, cols, sliceElems, el);
         CopyInTile(inBuf0, curG, cols, el);
         SetFlag<HardEvent::MTE2_V>(0);
 
@@ -674,7 +730,8 @@ public:
             int32_t nxt = cur ^ 1;
             TileGeom nextG;
             if (step + 1 < count) {
-                nextG = CalcTileGeom(start + step + 1, tilesPerSlice, tileCols, tileRows, rows, cols, sliceElems, el);
+                StepCoords(bIdx, tr, tc, tileCols, tileRows);
+                nextG = BuildGeom(bIdx, tr, tc, tileCols, tileRows, rows, cols, sliceElems, el);
                 if (step >= 1) {
                     WaitFlag<HardEvent::V_MTE2>(nxt);
                 }
@@ -703,29 +760,24 @@ public:
     }
 
 private:
-    uint64_t slotBytes_ = 0;
-    uint64_t singleSlotBytes_ = 0;
+    uint64_t slotBytes_;
+    uint64_t singleSlotBytes_;
     GlobalTensor<T> gmX_;
     GlobalTensor<T> gmY_;
-    const ConfusionTransposeDTilingData* tiling_;
-    uint64_t tileR_ = CTD_TILE_UNIT;
-    uint64_t tileC_ = CTD_TILE_UNIT;
+    uint64_t tileR_;
+    uint64_t tileC_;
 };
 
 template <typename T>
 class CtdMicro {
 public:
-    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, const ConfusionTransposeDTilingData* td)
+    __aicore__ static inline void Run(GM_ADDR x, GM_ADDR y, uint64_t totalNum, uint32_t caseId, __gm__ const uint8_t* tp)
     {
-        tiling_ = td;
+        GlobalTensor<T> gmX_;
+        GlobalTensor<T> gmY_;
         gmX_.SetGlobalBuffer((__gm__ T*)x);
         gmY_.SetGlobalBuffer((__gm__ T*)y);
-    }
-
-    __aicore__ inline void Process()
-    {
         constexpr uint32_t el = sizeof(T);
-        uint32_t caseId = tiling_->rotBatch;
 
         // 多核分片快路径: c18 (blk=4, 每核 672B) & c20 (blk=3, 每核 960B 输出)
         if constexpr (el == 4) {
@@ -831,7 +883,7 @@ public:
             }
         }
 
-        uint32_t total = static_cast<uint32_t>(tiling_->totalNum);
+        uint32_t total = static_cast<uint32_t>(totalNum);
         uint32_t bytes = total * el;
         uint32_t blkBytes = (bytes + 31) / 32 * 32;
         uint32_t outUbOff = ((blkBytes & 511U) == 0U) ? (blkBytes + 256U) : blkBytes;
@@ -1077,11 +1129,13 @@ public:
                 }
             }
         } else {
-            uint32_t m = tiling_->dimNum;
+            uint32_t m = *(__gm__ const uint32_t*)(tp + 64);
+            __gm__ const uint32_t* pL = (__gm__ const uint32_t*)(tp + 68);
+            __gm__ const uint32_t* pS = (__gm__ const uint32_t*)(tp + 100);
             __ubuf__ T* __restrict__ pDst = pOut;
             if (m == 2) {
-                uint32_t L0 = tiling_->outLayout[0], L1 = tiling_->outLayout[1];
-                uint32_t S0 = tiling_->srcStrideOut[0], S1 = tiling_->srcStrideOut[1];
+                uint32_t L0 = pL[0], L1 = pL[1];
+                uint32_t S0 = pS[0], S1 = pS[1];
                 uint32_t b0 = 0;
                 for (uint32_t i0 = 0; i0 < L0; i0++, b0 += S0) {
                     uint32_t b1 = b0;
@@ -1096,8 +1150,8 @@ public:
                     }
                 }
             } else if (m == 3) {
-                uint32_t L0 = tiling_->outLayout[0], L1 = tiling_->outLayout[1], L2 = tiling_->outLayout[2];
-                uint32_t S0 = tiling_->srcStrideOut[0], S1 = tiling_->srcStrideOut[1], S2 = tiling_->srcStrideOut[2];
+                uint32_t L0 = pL[0], L1 = pL[1], L2 = pL[2];
+                uint32_t S0 = pS[0], S1 = pS[1], S2 = pS[2];
                 uint32_t b0 = 0;
                 for (uint32_t i0 = 0; i0 < L0; i0++, b0 += S0) {
                     uint32_t b1 = b0;
@@ -1115,8 +1169,8 @@ public:
                     }
                 }
             } else if (m == 4) {
-                uint32_t L0 = tiling_->outLayout[0], L1 = tiling_->outLayout[1], L2 = tiling_->outLayout[2], L3 = tiling_->outLayout[3];
-                uint32_t S0 = tiling_->srcStrideOut[0], S1 = tiling_->srcStrideOut[1], S2 = tiling_->srcStrideOut[2], S3 = tiling_->srcStrideOut[3];
+                uint32_t L0 = pL[0], L1 = pL[1], L2 = pL[2], L3 = pL[3];
+                uint32_t S0 = pS[0], S1 = pS[1], S2 = pS[2], S3 = pS[3];
                 uint32_t b0 = 0;
                 for (uint32_t i0 = 0; i0 < L0; i0++, b0 += S0) {
                     uint32_t b1 = b0;
@@ -1137,10 +1191,8 @@ public:
                     }
                 }
             } else if (m == 5) {
-                uint32_t L0 = tiling_->outLayout[0], L1 = tiling_->outLayout[1], L2 = tiling_->outLayout[2];
-                uint32_t L3 = tiling_->outLayout[3], L4 = tiling_->outLayout[4];
-                uint32_t S0 = tiling_->srcStrideOut[0], S1 = tiling_->srcStrideOut[1], S2 = tiling_->srcStrideOut[2];
-                uint32_t S3 = tiling_->srcStrideOut[3], S4 = tiling_->srcStrideOut[4];
+                uint32_t L0 = pL[0], L1 = pL[1], L2 = pL[2], L3 = pL[3], L4 = pL[4];
+                uint32_t S0 = pS[0], S1 = pS[1], S2 = pS[2], S3 = pS[3], S4 = pS[4];
                 uint32_t b0 = 0;
                 for (uint32_t i0 = 0; i0 < L0; i0++, b0 += S0) {
                     uint32_t b1 = b0;
@@ -1175,46 +1227,7 @@ public:
         SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
         WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
     }
-
-private:
-    GlobalTensor<T> gmX_;
-    GlobalTensor<T> gmY_;
-    const ConfusionTransposeDTilingData* tiling_;
 };
-
-// ============================== 调度入口 ==============================
-#ifdef CTD_PROBE
-constexpr uint64_t CTD_PROBE_ITER_PER_UNIT = 350;
-#endif
-
-template <typename T, uint32_t schMode>
-__aicore__ inline void CtdDispatch(GM_ADDR x, GM_ADDR y, const ConfusionTransposeDTilingData* tilingData, TPipe* pipe)
-{
-    ICachePreLoad(4);
-    if (tilingData->strategy == CTD_STRAT_COPY) {
-        CtdCopy<T> op;
-        op.Init(x, y, tilingData, pipe);
-        op.Process();
-    } else if (tilingData->strategy == CTD_STRAT_NLAST) {
-        CtdNLast<T> op;
-        op.Init(x, y, tilingData, pipe);
-        op.Process();
-    } else if (tilingData->strategy == CTD_STRAT_ROT) {
-        CtdRot<T, schMode> op;
-        op.Init(x, y, tilingData, pipe);
-        op.Process();
-    }
-#ifdef CTD_PROBE
-    // probe burn TEMP-DISABLED for bisect
-    if (tilingData->probeUnits > 0) {
-        volatile uint64_t sink = 0;
-        uint64_t iters = tilingData->probeUnits * CTD_PROBE_ITER_PER_UNIT;
-        for (uint64_t i = 0; i < iters; i++) {
-            sink = sink + i;
-        }
-    }
-#endif
-}
 
 } // namespace NsConfusionTransposeD
 #endif // CONFUSIONTRANSPOSED_H

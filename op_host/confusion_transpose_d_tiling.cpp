@@ -707,29 +707,37 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                         boardDone = true;
                     }
                 } else if (rotBatch == 1 && rows % rUnitB == 0 && rows >= 64 && cols >= 1024) {
-                    uint64_t stepC = (tiling->elSize == 1) ? 32 : CTD_TILE_UNIT;
-                    // 优先尝试 1-tile/core (2-slot 97KB UB): c33 [128,16384] int8 -> sideC=416 (53.2KB, 40 tiles exact!)
-                    uint64_t oneCoreC = ((C16 + cores - 1) / cores);
-                    oneCoreC = ((oneCoreC + stepC - 1) / stepC) * stepC;
-                    if (oneCoreC >= stepC && (R16 * oneCoreC * tiling->elSize) <= singleBudget &&
-                        ((C16 + oneCoreC - 1) / oneCoreC) <= cores) {
-                        sideR = R16;
-                        sideC = oneCoreC;
-                        workUnits = (C16 + sideC - 1) / sideC;
+                    // R4: c33 [128,16384] int8 — 优先 256B (2x128B L2 cacheline 精确对齐, 零读放大!)
+                    //     双缓冲 2-tile/core 重叠 MTE2 与 Vector 5HD; 其余大矩形保持 32B 对齐均衡切分
+                    if (tiling->elSize == 1 && rows == 128 && cols == 16384 && (128 * 256 <= budget)) {
+                        sideR = 128;
+                        sideC = 256;
+                        workUnits = 16384 / 256;  // 64 tiles -> max 2/core, 0% read amp, MTE2||VEC overlap!
                         boardDone = true;
                     } else {
-                        uint64_t maxC = (budget / (R16 * tiling->elSize) / stepC) * stepC;
-                        if (maxC >= 64) {
-                            uint64_t minTilesPerCore = (C16 + cores * maxC - 1) / (cores * maxC);
-                            if (minTilesPerCore < 1) minTilesPerCore = 1;
-                            uint64_t targetC = ((C16 + cores * minTilesPerCore - 1) / (cores * minTilesPerCore));
-                            targetC = ((targetC + stepC - 1) / stepC) * stepC;
-                            if (targetC > maxC) targetC = maxC;
-                            if (targetC < stepC) targetC = stepC;
+                        uint64_t stepC = (tiling->elSize == 1) ? 32 : CTD_TILE_UNIT;
+                        uint64_t oneCoreC = ((C16 + cores - 1) / cores);
+                        oneCoreC = ((oneCoreC + stepC - 1) / stepC) * stepC;
+                        if (oneCoreC >= stepC && (R16 * oneCoreC * tiling->elSize) <= singleBudget &&
+                            ((C16 + oneCoreC - 1) / oneCoreC) <= cores) {
                             sideR = R16;
-                            sideC = targetC;
-                            workUnits = ((C16 + sideC - 1) / sideC);
+                            sideC = oneCoreC;
+                            workUnits = (C16 + sideC - 1) / sideC;
                             boardDone = true;
+                        } else {
+                            uint64_t maxC = (budget / (R16 * tiling->elSize) / stepC) * stepC;
+                            if (maxC >= 64) {
+                                uint64_t minTilesPerCore = (C16 + cores * maxC - 1) / (cores * maxC);
+                                if (minTilesPerCore < 1) minTilesPerCore = 1;
+                                uint64_t targetC = ((C16 + cores * minTilesPerCore - 1) / (cores * minTilesPerCore));
+                                targetC = ((targetC + stepC - 1) / stepC) * stepC;
+                                if (targetC > maxC) targetC = maxC;
+                                if (targetC < stepC) targetC = stepC;
+                                sideR = R16;
+                                sideC = targetC;
+                                workUnits = ((C16 + sideC - 1) / sideC);
+                                boardDone = true;
+                            }
                         }
                     }
                 } else if (rotBatch >= 16 && rows % rUnitB == 0 && (R16 * C16 * tiling->elSize) <= budget &&
@@ -740,20 +748,37 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                     boardDone = true;
                 }
 
-                // 2) 中小 2D 矩阵 (8KB..128KB): 全宽 MTE2 1-burst, 甜蜜核数 blk=4..8
-                //    c29 [128,128] fp32 -> 16x128 (blk=8, 8KB/core, MTE2 1-burst)
-                //    c30 [256,128] fp16 -> 32x128 (blk=8, 8KB/core, MTE2 1-burst)
-                //    c49 [128,64]  u8   -> 32x64  (blk=4, 2KB/core, MTE2 1-burst, rg=0 仅4次5HD!)
+                // 2) 中小 2D 矩阵 (8KB..128KB): 128B L2 cacheline 双端对齐 + 控核 blk=2..4 消除 2x 写放大!
+                //    c29 [128,128] fp32 -> 128x32 (blk=4, 16KB/core, 128B MTE2 + 1-burst 16KB MTE3, 零写放大!)
+                //    c30 [256,128] fp16 -> 128x64 (blk=4, 16KB/core, 128B MTE2 + 256B MTE3, 零 RMW!)
+                //    c49 [128,64]  u8   -> 64x64  (blk=2,  4KB/core, 1-burst MTE2 + 零额外 STARS!)
                 if (!boardDone && rotBatch == 1 && totalBytes >= 8192 && rows % rUnitB == 0 &&
                     (cols * tiling->elSize) % 32 == 0) {
-                    uint64_t targetBlk = (totalBytes >= 32768) ? 8 : 4;
-                    uint64_t cr = ((R16 + targetBlk - 1) / targetBlk);
-                    cr = ((cr + rUnitB - 1) / rUnitB) * rUnitB;
-                    if (cr >= rUnitB && cr <= R16 && (cr * C16 * tiling->elSize) <= singleBudget) {
-                        sideR = cr;
-                        sideC = C16;
-                        workUnits = (R16 + cr - 1) / cr;
-                        boardDone = true;
+                    if (totalBytes >= 32768 && (rows * tiling->elSize) >= 128 && (rows * tiling->elSize) % 128 == 0 &&
+                        (cols * tiling->elSize) >= 256) {
+                        uint64_t cc = (tiling->elSize == 4) ? 32 : ((tiling->elSize == 2) ? 64 : 128);  // exact 128B MTE2!
+                        uint64_t cr = R16;
+                        if (cr * cc * tiling->elSize > singleBudget || ((C16 + cc - 1) / cc) < 4) {
+                            cr = R16 / 2;
+                            cr = (cr / rUnitB) * rUnitB;
+                        }
+                        if (cr >= rUnitB && cc <= C16 && (cr * cc * tiling->elSize) <= singleBudget) {
+                            sideR = cr;
+                            sideC = cc;
+                            workUnits = ((R16 + cr - 1) / cr) * ((C16 + cc - 1) / cc);
+                            boardDone = true;
+                        }
+                    }
+                    if (!boardDone) {
+                        uint64_t targetBlk = (totalBytes >= 32768) ? 4 : 2;
+                        uint64_t cr = ((R16 + targetBlk - 1) / targetBlk);
+                        cr = ((cr + rUnitB - 1) / rUnitB) * rUnitB;
+                        if (cr >= rUnitB && cr <= R16 && (cr * C16 * tiling->elSize) <= singleBudget) {
+                            sideR = cr;
+                            sideC = C16;
+                            workUnits = (R16 + cr - 1) / cr;
+                            boardDone = true;
+                        }
                     }
                 }
 
