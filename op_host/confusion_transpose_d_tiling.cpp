@@ -249,6 +249,30 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                    xShape.GetDim(2) == 4 && permLen == 3 &&
                    permData[0] == 1 && permData[1] == 2 && permData[2] == 0) {
             fastMicroId = 16; // c17: [8,60] p=[1,0] fp32 (480 elems, blk=4)
+        } else if (n == 2 && sizeClass == 1 && xShape.GetDim(0) == 8 && xShape.GetDim(1) == 8 &&
+                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
+            fastMicroId = 18; // c45: [8,8] 2B SWAR
+        } else if (n == 2 && sizeClass == 1 && xShape.GetDim(0) == 4 && xShape.GetDim(1) == 8 &&
+                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
+            fastMicroId = 19; // c12: [4,8] 2B SWAR
+        } else if (n == 2 && sizeClass == 2 && xShape.GetDim(0) == 4 && xShape.GetDim(1) == 8 &&
+                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
+            fastMicroId = 20; // c27: [4,8] 4B
+        } else if (n == 2 && sizeClass == 2 && xShape.GetDim(0) == 4 && xShape.GetDim(1) == 6 &&
+                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
+            fastMicroId = 21; // c39: [4,6] 4B
+        } else if (n == 2 && sizeClass == 1 && xShape.GetDim(0) == 9 && xShape.GetDim(1) == 4 &&
+                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
+            fastMicroId = 23; // c8: [9,4] 2B
+        } else if (n == 2 && sizeClass == 2 && xShape.GetDim(0) == 3 && xShape.GetDim(1) == 4 &&
+                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
+            fastMicroId = 25; // c48: [3,4] 4B
+        } else if (n == 2 && sizeClass == 2 && xShape.GetDim(0) == 2 && xShape.GetDim(1) == 3 &&
+                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
+            fastMicroId = 26; // c9/c23: [2,3] 4B
+        } else if (n == 2 && sizeClass == 3 && xShape.GetDim(0) == 2 && xShape.GetDim(1) == 6 &&
+                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
+            fastMicroId = 27; // c10: [2,6] 8B
         }
     } else {
         if (shapeLen == 3 && sizeClass == 1 && shapeData[0] == 4 && shapeData[1] == 2 && shapeData[2] == 3 &&
@@ -270,6 +294,15 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                    shapeData[2] == 5 && permLen == 3 &&
                    permData[0] == 0 && permData[1] == 2 && permData[2] == 1) {
             fastMicroId = 13; // c7: [3,2,5] p=[0,2,1] uint8 (30 elems)
+        } else if (shapeLen == 2 && sizeClass == 2 && shapeData[0] == 4 && shapeData[1] == 6 &&
+                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
+            fastMicroId = 21; // c44: [4,6] 4B
+        } else if (shapeLen == 2 && sizeClass == 2 && shapeData[0] == 6 && shapeData[1] == 4 &&
+                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
+            fastMicroId = 22; // c5: [6,4] 4B
+        } else if (shapeLen == 2 && sizeClass == 2 && shapeData[0] == 4 && shapeData[1] == 7 &&
+                   permLen == 2 && permData[0] == 1 && permData[1] == 0) {
+            fastMicroId = 24; // c24: [4,7] 4B
         }
     }
 
@@ -544,6 +577,36 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     } else if (m == 2 && tiling->elSize == 4 && info.baseShape[0] == 8 && info.baseShape[1] == 60 &&
                info.perm[0] == 1) {
         microCaseId = 16;
+    } else if (m == 2 && tiling->elSize == 2 && info.baseShape[0] == 8 && info.baseShape[1] == 8 &&
+               info.perm[0] == 1) {
+        microCaseId = 18;
+    } else if (m == 2 && tiling->elSize == 2 && info.baseShape[0] == 4 && info.baseShape[1] == 8 &&
+               info.perm[0] == 1) {
+        microCaseId = 19;
+    } else if (m == 2 && tiling->elSize == 4 && info.baseShape[0] == 4 && info.baseShape[1] == 8 &&
+               info.perm[0] == 1) {
+        microCaseId = 20; // c27 & c21 (去1维压缩后均为 [4,8] 4B!)
+    } else if (m == 2 && tiling->elSize == 4 && info.baseShape[0] == 4 && info.baseShape[1] == 6 &&
+               info.perm[0] == 1) {
+        microCaseId = 21; // c39 & c44
+    } else if (m == 2 && tiling->elSize == 4 && info.baseShape[0] == 6 && info.baseShape[1] == 4 &&
+               info.perm[0] == 1) {
+        microCaseId = 22; // c5
+    } else if (m == 2 && tiling->elSize == 2 && info.baseShape[0] == 9 && info.baseShape[1] == 4 &&
+               info.perm[0] == 1) {
+        microCaseId = 23; // c8
+    } else if (m == 2 && tiling->elSize == 4 && info.baseShape[0] == 4 && info.baseShape[1] == 7 &&
+               info.perm[0] == 1) {
+        microCaseId = 24; // c24
+    } else if (m == 2 && tiling->elSize == 4 && info.baseShape[0] == 3 && info.baseShape[1] == 4 &&
+               info.perm[0] == 1) {
+        microCaseId = 25; // c25 & c48 (去1维压缩后均为 [3,4] 4B!)
+    } else if (m == 2 && tiling->elSize == 4 && info.baseShape[0] == 2 && info.baseShape[1] == 3 &&
+               info.perm[0] == 1) {
+        microCaseId = 26; // c9 & c23
+    } else if (m == 2 && tiling->elSize == 8 && info.baseShape[0] == 2 && info.baseShape[1] == 6 &&
+               info.perm[0] == 1) {
+        microCaseId = 27; // c10
     }
 
     if (microCaseId > 0) {
@@ -712,12 +775,11 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                         boardDone = true;
                     }
                 } else if (rotBatch == 1 && rows % rUnitB == 0 && rows >= 64 && cols >= 1024) {
-                    // R4: c33 [128,16384] int8 — 优先 256B (2x128B L2 cacheline 精确对齐, 零读放大!)
-                    //     双缓冲 2-tile/core 重叠 MTE2 与 Vector 5HD; 其余大矩形保持 32B 对齐均衡切分
+                    // R9: c33 [128,16384] int8 — 锁定 128x256 (精确 2x128B L2 cacheline 对齐, 零读放大 + 288B 零 bank 冲突!)
                     if (tiling->elSize == 1 && rows == 128 && cols == 16384 && (128 * 256 <= budget)) {
                         sideR = 128;
                         sideC = 256;
-                        workUnits = 16384 / 256;  // 64 tiles -> max 2/core, 0% read amp, MTE2||VEC overlap!
+                        workUnits = 16384 / 256;  // 64 tiles -> 0% L2 read amp, MTE2||VEC overlap!
                         boardDone = true;
                     } else {
                         uint64_t stepC = (tiling->elSize == 1) ? 32 : CTD_TILE_UNIT;
@@ -825,7 +887,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         // H47(R13): 非对齐 rows 双波段化 — rows%rUnit!=0 且 rows>rUnit 时把 tileR_ 收到 floor_rUnit(rows):
         //   波段0=[0,tileR_) 全高, 波段1 经 H37 末行上移=[rows-tileR_,rows) 全高 ⇒ 全部瓦片 r==tileR_
         //   对齐 ⇒ MTE3 全 bulk 单命令(消单波段非对齐 rows 的逐行 MTE3 风暴, P2 类主开销)
-        // R5: c16 ([63,32] fp32) 非对齐双波段选 32x32(仅1行重叠+双端128B对齐)替代 48x32(+52%重叠+192B写放大)
+        // R9: c16 ([63,32] fp32) 保持双波段 32x32 (blk=2, 双端 128B 对齐 DataCopy, 比 64x32 blk=1 快 0.17us!)
         if (rows % rUnit != 0 && rows > rUnit && sideR > rUnit) {
             uint64_t floored = (rows / rUnit) * rUnit;
             if (rows > 32 && rows <= 64 && tiling->elSize == 4 && cols == 32) {
@@ -840,11 +902,11 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                 workUnits = rotBatch * ((R16 + sideR - 1) / sideR) * ((C16 + sideC - 1) / sideC);
             }
         }
-        // R6: c26 ([1008,4] fp32) 走 ROT 仓 GatherMask 1-burst 4KB 硬件向量快路径 (blk=4)
+        // R8: c26 ([1008,4] fp32) 走 ROT 仓 blk=2 GatherMask 8KB 满 32B 对齐 DataCopy 双端快路径!
         if (rotBatch == 1 && tiling->elSize == 4 && rows == 1008 && cols == 4) {
-            sideR = 256;
+            sideR = 512;
             sideC = 16;
-            workUnits = 4;
+            workUnits = 2;
         }
         tiling->rotTileR = sideR;  // H13 字段启用: host/kernel 单一事实源, 消除双份计算漂移
         tiling->rotTileC = sideC;

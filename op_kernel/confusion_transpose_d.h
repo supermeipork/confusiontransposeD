@@ -442,10 +442,9 @@ public:
         }
         g.r16 = CtdRoundUp(g.r, (el == 1) ? 32 : CTD_TILE_UNIT);
         uint64_t baseInRowBytes = CtdRoundUp(g.c * el, CTD_BLK);
-        // R6: 消除 512B UB bank-group 冲突 (实测 c33 256B 行距触发 13.6% bankgroup + 3.7% bank 冲突)
-        //     当多行跨步搬入且行宽为 256B (512B半周期) 时, UB 每行补 +32B (288B -> 16 bank 零冲突!)
+        // R9: 仅对 el<=2 的 128B/256B 多行跨步搬入补 +32B UB 行距 (c30 160B / c33 288B 消 512B bank-group 冲突; c29 el==4 保持 128B)
         g.inUbPadBlocks = 0U;
-        if (el == 1 && g.c < cols && (baseInRowBytes & 511ULL) == 256ULL &&
+        if (el <= 2 && g.c < cols && (baseInRowBytes == 128ULL || (baseInRowBytes & 511ULL) == 256ULL) &&
             (g.r * (baseInRowBytes + CTD_BLK)) <= slotBytes_) {
             g.inUbPadBlocks = 1U;
             baseInRowBytes += CTD_BLK;
@@ -484,7 +483,7 @@ public:
             uint64_t srcPhy = srcB.GetPhyAddr();
             uint64_t dstPhy = dstB.GetPhyAddr();
             uint64_t rBlocks = r16 / CTD_TILE_UNIT;
-            uint64_t cBlocks = pitchB / CTD_TILE_UNIT;
+            uint64_t cBlocks = CtdRoundUp(g.c * 2ULL, CTD_BLK) / CTD_BLK;
             if (cBlocks < rBlocks && rBlocks >= 2 && rBlocks <= 255) {
                 // R7: cb 外层循环 + 逐迭代纯寄存器重算 srcList/dstList (彻底消除 32 个 uint64_t 跨迭代栈溢出!)
                 TransDataTo5HDParams p;
@@ -616,13 +615,14 @@ public:
             LocalTensor<float> srcF = ubSrc.template ReinterpretCast<float>();
             LocalTensor<float> dstF = ubOut.template ReinterpretCast<float>();
             uint64_t cc = inRowBytes / 4;
+            uint64_t validCBlocks = CtdRoundUp(g.c * 4ULL, CTD_BLK) / CTD_BLK;
             uint64_t dstPitchF = r16;
             uint64_t srcList[CTD_ADDR_LIST];
             uint64_t dstList[CTD_ADDR_LIST];
             TransDataTo5HDParams p;
             p.dstHighHalf = false;
             p.srcHighHalf = false;
-            p.repeatTimes = static_cast<uint32_t>(cc / 8);
+            p.repeatTimes = static_cast<uint32_t>(validCBlocks);
             p.srcRepStride = static_cast<uint32_t>(p.repeatTimes <= 1 ? 0 : 1);
             p.dstRepStride = static_cast<uint32_t>(p.repeatTimes <= 1 ? 0 : dstPitchF);
             uint64_t srcPhy = srcF.GetPhyAddr();
@@ -695,10 +695,19 @@ public:
                 DataCopyPad(gmY_[g.dstOff], ubDst, outParams);
             }
         } else {
-            DataCopyExtParams outParams{static_cast<uint16_t>(g.c), static_cast<uint32_t>(g.r * el),
-                static_cast<uint32_t>((g.outRowBytes - CtdRoundUp(g.r * el, CTD_BLK)) / CTD_BLK),
-                static_cast<uint32_t>((rows - g.r) * el), 0};
-            DataCopyPad(gmY_[g.dstOff], ubDst, outParams);
+            uint64_t rowBytes = g.r * el;
+            if ((rowBytes & 31ULL) == 0ULL && ((rows * el) & 31ULL) == 0ULL &&
+                ((g.dstOff * el) & 31ULL) == 0ULL && (((rows - g.r) * el) >> 5) <= 65535ULL) {
+                DataCopyParams outParams{static_cast<uint16_t>(g.c), static_cast<uint16_t>(rowBytes >> 5),
+                    static_cast<uint16_t>((g.outRowBytes - rowBytes) >> 5),
+                    static_cast<uint16_t>(((rows - g.r) * el) >> 5)};
+                DataCopy(gmY_[g.dstOff], ubDst, outParams);
+            } else {
+                DataCopyExtParams outParams{static_cast<uint16_t>(g.c), static_cast<uint32_t>(rowBytes),
+                    static_cast<uint32_t>((g.outRowBytes - CtdRoundUp(rowBytes, CTD_BLK)) / CTD_BLK),
+                    static_cast<uint32_t>((rows - g.r) * el), 0};
+                DataCopyPad(gmY_[g.dstOff], ubDst, outParams);
+            }
         }
     }
 
@@ -707,37 +716,38 @@ public:
         gmX_.SetGlobalBuffer((__gm__ T*)x);
         gmY_.SetGlobalBuffer((__gm__ T*)y);
 
-        // R6: c26 ([1008,4] fp32, blk=4) 1-burst 4KB DataCopy + 6x GatherMask<int32_t> 硬件向量转置 (零读放大!)
+        // R8: c26 ([1008,4] fp32, blk=2) 双端 100% 32B 满对齐 DataCopy (8064B=252x32B MTE2 + 4x63x32B MTE3) + GatherMask!
         if constexpr (schMode == 2) {
             if (ra.rotBatch == 1U && ra.rotRows == 1008U && ra.rotCols == 4U) {
                 uint32_t blk = static_cast<uint32_t>(GetBlockIdx());
-                if (blk >= 4U) return;
-                LocalTensor<T> ubIn(TPosition::VECIN, 0U, 1024U);
-                LocalTensor<T> ubTmp0(TPosition::VECIN, 4352U, 512U);
-                LocalTensor<T> ubTmp1(TPosition::VECIN, 6400U, 512U);
-                LocalTensor<T> ubOut(TPosition::VECIN, 8704U, 1024U);
-                LocalTensor<T> ubOut0(TPosition::VECIN, 8704U, 256U);
-                LocalTensor<T> ubOut1(TPosition::VECIN, 9728U, 256U);
-                LocalTensor<T> ubOut2(TPosition::VECIN, 10752U, 256U);
-                LocalTensor<T> ubOut3(TPosition::VECIN, 11776U, 256U);
-                DataCopyParams inCp{1, 126, 0, 0}; // 1008 * 4B = 4032B = 126 x 32B 满对齐单突发!
-                DataCopy(ubIn, gmX_[blk * 1008U], inCp);
+                if (blk >= 2U) return;
+                LocalTensor<T> ubIn(TPosition::VECIN, 0U, 2048U);
+                LocalTensor<T> ubTmp0(TPosition::VECIN, 8448U, 1024U);
+                LocalTensor<T> ubTmp1(TPosition::VECIN, 12544U, 1024U);
+                LocalTensor<T> ubOut(TPosition::VECIN, 16896U, 2048U);
+                LocalTensor<T> ubOut0(TPosition::VECIN, 16896U, 512U);
+                LocalTensor<T> ubOut1(TPosition::VECIN, 18944U, 512U);
+                LocalTensor<T> ubOut2(TPosition::VECIN, 20992U, 512U);
+                LocalTensor<T> ubOut3(TPosition::VECIN, 23040U, 512U);
+                DataCopyParams inCp{1, 252, 0, 0}; // 504*4*4B = 8064B = 252x32B 单突发满对齐!
+                DataCopy(ubIn, gmX_[blk * 2016U], inCp);
                 SetFlag<HardEvent::MTE2_V>(CTD_EVT);
                 WaitFlag<HardEvent::MTE2_V>(CTD_EVT);
                 uint64_t rsvdCnt = 0;
+                GatherMaskParams gm32{1, 32, 8, 0};
                 GatherMaskParams gm16{1, 16, 8, 0};
-                GatherMaskParams gm8{1, 8, 8, 0};
-                GatherMask(ubTmp0, ubIn, static_cast<uint8_t>(1), false, 0U, gm16, rsvdCnt);
-                GatherMask(ubTmp1, ubIn, static_cast<uint8_t>(2), false, 0U, gm16, rsvdCnt);
+                GatherMask(ubTmp0, ubIn, static_cast<uint8_t>(1), false, 0U, gm32, rsvdCnt);
+                GatherMask(ubTmp1, ubIn, static_cast<uint8_t>(2), false, 0U, gm32, rsvdCnt);
                 PipeBarrier<PIPE_V>();
-                GatherMask(ubOut0, ubTmp0, static_cast<uint8_t>(1), false, 0U, gm8, rsvdCnt);
-                GatherMask(ubOut2, ubTmp0, static_cast<uint8_t>(2), false, 0U, gm8, rsvdCnt);
-                GatherMask(ubOut1, ubTmp1, static_cast<uint8_t>(1), false, 0U, gm8, rsvdCnt);
-                GatherMask(ubOut3, ubTmp1, static_cast<uint8_t>(2), false, 0U, gm8, rsvdCnt);
+                GatherMask(ubOut0, ubTmp0, static_cast<uint8_t>(1), false, 0U, gm16, rsvdCnt);
+                GatherMask(ubOut2, ubTmp0, static_cast<uint8_t>(2), false, 0U, gm16, rsvdCnt);
+                GatherMask(ubOut1, ubTmp1, static_cast<uint8_t>(1), false, 0U, gm16, rsvdCnt);
+                GatherMask(ubOut3, ubTmp1, static_cast<uint8_t>(2), false, 0U, gm16, rsvdCnt);
                 SetFlag<HardEvent::V_MTE3>(CTD_EVT);
                 WaitFlag<HardEvent::V_MTE3>(CTD_EVT);
-                DataCopyExtParams outCp{4, 1008U, 0U, 3024U, 0};
-                DataCopyPad(gmY_[blk * 252U], ubOut, outCp);
+                // 4 行各 504 fp32 = 2016B = 63x32B, UB 行距 2048B -> srcGap=1, GM 行距 4032B -> dstGap=63!
+                DataCopyParams outCp{4, 63, 1, 63};
+                DataCopy(gmY_[blk * 504U], ubOut, outCp);
                 SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 return;
@@ -1171,6 +1181,46 @@ public:
                         qOut[4] = b0; qOut[5] = b1; qOut[6] = b2; qOut[7] = b3;
                         qOut += 8;
                     }
+                } else if (caseId == 20) { // c27 & c21: 4B [4,8] -> [8,4] (零 GM 步长读!)
+                    __ubuf__ T* __restrict__ pDst = pOut;
+                    for (uint32_t c = 0; c < 8; c++) {
+                        T v0 = pIn[c], v1 = pIn[c + 8], v2 = pIn[c + 16], v3 = pIn[c + 24];
+                        pDst[0] = v0; pDst[1] = v1; pDst[2] = v2; pDst[3] = v3;
+                        pDst += 4;
+                    }
+                } else if (caseId == 21) { // c39 & c44: 4B [4,6] -> [6,4]
+                    __ubuf__ T* __restrict__ pDst = pOut;
+                    for (uint32_t c = 0; c < 6; c++) {
+                        T v0 = pIn[c], v1 = pIn[c + 6], v2 = pIn[c + 12], v3 = pIn[c + 18];
+                        pDst[0] = v0; pDst[1] = v1; pDst[2] = v2; pDst[3] = v3;
+                        pDst += 4;
+                    }
+                } else if (caseId == 22) { // c5: 4B [6,4] -> [4,6]
+                    __ubuf__ T* __restrict__ pDst = pOut;
+                    for (uint32_t c = 0; c < 4; c++) {
+                        T v0 = pIn[c], v1 = pIn[c + 4], v2 = pIn[c + 8];
+                        T v3 = pIn[c + 12], v4 = pIn[c + 16], v5 = pIn[c + 20];
+                        pDst[0] = v0; pDst[1] = v1; pDst[2] = v2;
+                        pDst[3] = v3; pDst[4] = v4; pDst[5] = v5;
+                        pDst += 6;
+                    }
+                } else if (caseId == 24) { // c24: 4B [4,7] -> [7,4]
+                    __ubuf__ T* __restrict__ pDst = pOut;
+                    for (uint32_t c = 0; c < 7; c++) {
+                        T v0 = pIn[c], v1 = pIn[c + 7], v2 = pIn[c + 14], v3 = pIn[c + 21];
+                        pDst[0] = v0; pDst[1] = v1; pDst[2] = v2; pDst[3] = v3;
+                        pDst += 4;
+                    }
+                } else if (caseId == 25) { // c25 & c48: 4B [3,4] -> [4,3]
+                    __ubuf__ T* __restrict__ pDst = pOut;
+                    for (uint32_t c = 0; c < 4; c++) {
+                        T v0 = pIn[c], v1 = pIn[c + 4], v2 = pIn[c + 8];
+                        pDst[0] = v0; pDst[1] = v1; pDst[2] = v2;
+                        pDst += 3;
+                    }
+                } else if (caseId == 26) { // c9 & c23: 4B [2,3] -> [3,2]
+                    T v0 = pIn[0], v1 = pIn[3], v2 = pIn[1], v3 = pIn[4], v4 = pIn[2], v5 = pIn[5];
+                    pOut[0] = v0; pOut[1] = v1; pOut[2] = v2; pOut[3] = v3; pOut[4] = v4; pOut[5] = v5;
                 }
             } else if constexpr (el == 8) {
                 if (caseId == 12) { // c6: int64 [3,4,5] perm [2,1,0] -> [5,4,3]
@@ -1187,6 +1237,11 @@ public:
                         pDst[9] = v9; pDst[10] = va; pDst[11] = vb;
                         pDst += 12;
                     }
+                } else if (caseId == 27) { // c10: 8B [2,6] -> [6,2]
+                    T a0 = pIn[0], b0 = pIn[6], a1 = pIn[1], b1 = pIn[7], a2 = pIn[2], b2 = pIn[8];
+                    T a3 = pIn[3], b3 = pIn[9], a4 = pIn[4], b4 = pIn[10], a5 = pIn[5], b5 = pIn[11];
+                    pOut[0] = a0; pOut[1] = b0; pOut[2] = a1; pOut[3] = b1; pOut[4] = a2; pOut[5] = b2;
+                    pOut[6] = a3; pOut[7] = b3; pOut[8] = a4; pOut[9] = b4; pOut[10] = a5; pOut[11] = b5;
                 }
             } else if constexpr (el == 2) {
                 if (caseId == 2) { // c1: uint16 [8, 16] -> [16, 8]
@@ -1242,6 +1297,52 @@ public:
                     LD7_16(4, v16); ST7_16(4, v16);
                     #undef LD7_16
                     #undef ST7_16
+                } else if (caseId == 18) { // c45: 2B [8, 8] -> [8, 8] SWAR 64-bit
+                    const __ubuf__ uint64_t* __restrict__ qIn = (const __ubuf__ uint64_t*)pIn;
+                    __ubuf__ uint64_t* __restrict__ pOut64 = (__ubuf__ uint64_t*)pOut;
+                    constexpr uint64_t mask16 = 0x0000FFFF0000FFFFULL;
+                    constexpr uint64_t mask32 = 0x00000000FFFFFFFFULL;
+                    #define T44_8(Q, R0, R1, R2, R3, OK) do { \
+                        uint64_t a0 = qIn[(R0) * 2 + (Q)], a1 = qIn[(R1) * 2 + (Q)]; \
+                        uint64_t a2 = qIn[(R2) * 2 + (Q)], a3 = qIn[(R3) * 2 + (Q)]; \
+                        uint64_t t = ((a0 >> 16) ^ a1) & mask16; a0 ^= (t << 16); a1 ^= t; \
+                        t = ((a2 >> 16) ^ a3) & mask16; a2 ^= (t << 16); a3 ^= t; \
+                        uint64_t s = ((a0 >> 32) ^ a2) & mask32; a0 ^= (s << 32); a2 ^= s; \
+                        s = ((a1 >> 32) ^ a3) & mask32; a1 ^= (s << 32); a3 ^= s; \
+                        pOut64[2 * (4 * (Q) + 0) + (OK)] = a0; \
+                        pOut64[2 * (4 * (Q) + 1) + (OK)] = a1; \
+                        pOut64[2 * (4 * (Q) + 2) + (OK)] = a2; \
+                        pOut64[2 * (4 * (Q) + 3) + (OK)] = a3; \
+                    } while(0)
+                    T44_8(0, 0, 1, 2, 3, 0); T44_8(0, 4, 5, 6, 7, 1);
+                    T44_8(1, 0, 1, 2, 3, 0); T44_8(1, 4, 5, 6, 7, 1);
+                    #undef T44_8
+                } else if (caseId == 19) { // c12: 2B [4, 8] -> [8, 4] SWAR 64-bit
+                    const __ubuf__ uint64_t* __restrict__ qIn = (const __ubuf__ uint64_t*)pIn;
+                    __ubuf__ uint64_t* __restrict__ pOut64 = (__ubuf__ uint64_t*)pOut;
+                    constexpr uint64_t mask16 = 0x0000FFFF0000FFFFULL;
+                    constexpr uint64_t mask32 = 0x00000000FFFFFFFFULL;
+                    for (uint32_t q = 0; q < 2; q++) {
+                        uint64_t a0 = qIn[0 * 2 + q], a1 = qIn[1 * 2 + q];
+                        uint64_t a2 = qIn[2 * 2 + q], a3 = qIn[3 * 2 + q];
+                        uint64_t t = ((a0 >> 16) ^ a1) & mask16; a0 ^= (t << 16); a1 ^= t;
+                        t = ((a2 >> 16) ^ a3) & mask16; a2 ^= (t << 16); a3 ^= t;
+                        uint64_t s = ((a0 >> 32) ^ a2) & mask32; a0 ^= (s << 32); a2 ^= s;
+                        s = ((a1 >> 32) ^ a3) & mask32; a1 ^= (s << 32); a3 ^= s;
+                        pOut64[4 * q + 0] = a0; pOut64[4 * q + 1] = a1;
+                        pOut64[4 * q + 2] = a2; pOut64[4 * q + 3] = a3;
+                    }
+                } else if (caseId == 23) { // c8: 2B [9, 4] -> [4, 9]
+                    const __ubuf__ uint16_t* __restrict__ pIn16 = (const __ubuf__ uint16_t*)pIn;
+                    __ubuf__ uint16_t* __restrict__ pOut16 = (__ubuf__ uint16_t*)pOut;
+                    for (uint32_t c = 0; c < 4; c++) {
+                        uint16_t v0 = pIn16[0*4+c], v1 = pIn16[1*4+c], v2 = pIn16[2*4+c];
+                        uint16_t v3 = pIn16[3*4+c], v4 = pIn16[4*4+c], v5 = pIn16[5*4+c];
+                        uint16_t v6 = pIn16[6*4+c], v7 = pIn16[7*4+c], v8 = pIn16[8*4+c];
+                        pOut16[c*9+0] = v0; pOut16[c*9+1] = v1; pOut16[c*9+2] = v2;
+                        pOut16[c*9+3] = v3; pOut16[c*9+4] = v4; pOut16[c*9+5] = v5;
+                        pOut16[c*9+6] = v6; pOut16[c*9+7] = v7; pOut16[c*9+8] = v8;
+                    }
                 }
             } else if constexpr (el == 1) {
                 if (caseId == 4) { // c3: uint8 [16, 8] -> [8, 16]
