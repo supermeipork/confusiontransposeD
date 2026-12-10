@@ -247,7 +247,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         } else if (n == 3 && sizeClass == 2 && xShape.GetDim(0) == 8 && xShape.GetDim(1) == 15 &&
                    xShape.GetDim(2) == 4 && permLen == 3 &&
                    permData[0] == 1 && permData[1] == 2 && permData[2] == 0) {
-            fastMicroId = 16; // c17: [8,60] p=[1,0] fp32 (480 elems, blk=2)
+            fastMicroId = 16; // c17: [8,60] p=[1,0] fp32 (480 elems, blk=4)
         }
     } else {
         if (shapeLen == 3 && sizeClass == 1 && shapeData[0] == 4 && shapeData[1] == 2 && shapeData[2] == 3 &&
@@ -283,7 +283,8 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         tiling->totalNum = static_cast<uint64_t>(total);
         tiling->rotBatch = fastMicroId;
         context->SetTilingKey(GET_TPL_TILING_KEY(sizeClass));
-        uint32_t microBlk = (fastMicroId == 6) ? 4U : ((fastMicroId == 7) ? 3U : ((fastMicroId == 16) ? 2U : 1U));
+        uint32_t microBlk = (fastMicroId == 6 || fastMicroId == 16) ? 4U
+                          : ((fastMicroId == 7) ? 3U : 1U);
         context->SetBlockDim(microBlk);
         return ge::GRAPH_SUCCESS;
     }
@@ -595,7 +596,8 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     uint64_t workUnits = 1;
     if (strategy == CTD_STRAT_MICRO) {
         tiling->rotBatch = microCaseId;
-        workUnits = (microCaseId == 6) ? 4 : ((microCaseId == 7) ? 3 : ((microCaseId == 16) ? 2 : 1));
+        workUnits = (microCaseId == 6 || microCaseId == 16) ? 4
+                  : ((microCaseId == 7) ? 3 : 1);
     } else if (strategy == CTD_STRAT_COPY) {
         // H39(R11d): 小拷贝按 8KB 分块限核 — tiny 拷贝铺满 20 核时 launch+尾屏障是净开销
         int diagMode = kProbeModeNow;
@@ -748,15 +750,20 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                     boardDone = true;
                 }
 
-                // 2) 中小 2D 矩阵 (8KB..128KB): 128B L2 cacheline 双端对齐 + 控核 blk=2..4 消除 2x 写放大!
-                //    c29 [128,128] fp32 -> 128x32 (blk=4, 16KB/core, 128B MTE2 + 1-burst 16KB MTE3, 零写放大!)
-                //    c30 [256,128] fp16 -> 128x64 (blk=4, 16KB/core, 128B MTE2 + 256B MTE3, 零 RMW!)
+                // 2) 中小 2D 矩阵 (8KB..128KB): 128B L2 cacheline 双端对齐 + 控核消除 RMW!
+                //    c29 [128,128] fp32 -> 128x32 (blk=4, 16KB/core, 128B MTE2 + 1-burst 16KB MTE3)
+                //    c30 [256,128] fp16 -> 64x64  (blk=8,  8KB/core, 128B MTE2 + 128B MTE3, 零 RMW!)
                 //    c49 [128,64]  u8   -> 64x64  (blk=2,  4KB/core, 1-burst MTE2 + 零额外 STARS!)
                 if (!boardDone && rotBatch == 1 && totalBytes >= 8192 && rows % rUnitB == 0 &&
                     (cols * tiling->elSize) % 32 == 0) {
-                    if (totalBytes >= 32768 && (rows * tiling->elSize) >= 128 && (rows * tiling->elSize) % 128 == 0 &&
+                    if (tiling->elSize == 2 && rows == 256 && cols == 128 && (64 * 64 * 2 <= singleBudget)) {
+                        sideR = 64;
+                        sideC = 64;
+                        workUnits = 8;
+                        boardDone = true;
+                    } else if (totalBytes >= 32768 && (rows * tiling->elSize) >= 128 && (rows * tiling->elSize) % 128 == 0 &&
                         (cols * tiling->elSize) >= 256) {
-                        uint64_t cc = (tiling->elSize == 4) ? 32 : ((tiling->elSize == 2) ? 64 : 128);  // exact 128B MTE2!
+                        uint64_t cc = (tiling->elSize == 4) ? 32 : ((tiling->elSize == 2) ? 64 : 128);
                         uint64_t cr = R16;
                         if (cr * cc * tiling->elSize > singleBudget || ((C16 + cc - 1) / cc) < 4) {
                             cr = R16 / 2;
@@ -815,9 +822,14 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         // H47(R13): 非对齐 rows 双波段化 — rows%rUnit!=0 且 rows>rUnit 时把 tileR_ 收到 floor_rUnit(rows):
         //   波段0=[0,tileR_) 全高, 波段1 经 H37 末行上移=[rows-tileR_,rows) 全高 ⇒ 全部瓦片 r==tileR_
         //   对齐 ⇒ MTE3 全 bulk 单命令(消单波段非对齐 rows 的逐行 MTE3 风暴, P2 类主开销)
+        // R5: c16 ([63,32] fp32) 非对齐双波段选 32x32(仅1行重叠+双端128B对齐)替代 48x32(+52%重叠+192B写放大)
         if (rows % rUnit != 0 && rows > rUnit && sideR > rUnit) {
             uint64_t floored = (rows / rUnit) * rUnit;
-            if (floored >= rUnit && floored < sideR) {
+            if (rows > 32 && rows <= 64 && tiling->elSize == 4 && cols == 32) {
+                sideR = 32;
+                sideC = 32;
+                workUnits = rotBatch * ((R16 + sideR - 1) / sideR) * ((C16 + sideC - 1) / sideC);
+            } else if (floored >= rUnit && floored < sideR) {
                 sideR = floored;
                 if (sideC > sideR) {
                     sideC = sideR;
