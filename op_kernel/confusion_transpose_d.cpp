@@ -65,6 +65,8 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
         ra.rotTileR = *(__gm__ const uint32_t*)(tp + 52);
         ra.rotTileC = *(__gm__ const uint32_t*)(tp + 56);
         ra.rotBatch = *(__gm__ const uint32_t*)(tp + 60);
+        ra.tileRows = *(__gm__ const uint32_t*)(tp + 68);
+        ra.tileCols = *(__gm__ const uint32_t*)(tp + 72);
         InitSocState();
         if constexpr (sizeClass == 0) {
             NsConfusionTransposeD::CtdRot<int8_t, 0> op;

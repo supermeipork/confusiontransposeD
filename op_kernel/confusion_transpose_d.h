@@ -401,6 +401,8 @@ struct CtdRotArgs {
     uint32_t rotTileR;
     uint32_t rotTileC;
     uint32_t rotBatch;
+    uint32_t tileRows;
+    uint32_t tileCols;
 };
 
 template <typename T, uint32_t schMode>
@@ -484,28 +486,23 @@ public:
             uint64_t rBlocks = r16 / CTD_TILE_UNIT;
             uint64_t cBlocks = pitchB / CTD_TILE_UNIT;
             if (cBlocks < rBlocks && rBlocks >= 2 && rBlocks <= 255) {
-                // R6: cb 外层循环 (如 c32 256x64: 5HD 调用 16->4 次 -75% VA 标量开销; c30 128x64: 8->4 次)
+                // R7: cb 外层循环 + 逐迭代纯寄存器重算 srcList/dstList (彻底消除 32 个 uint64_t 跨迭代栈溢出!)
                 TransDataTo5HDParams p;
                 p.dstHighHalf = false;
                 p.srcHighHalf = false;
                 p.repeatTimes = static_cast<uint32_t>(rBlocks);
                 p.srcRepStride = static_cast<uint32_t>(pitchB);
                 p.dstRepStride = 1U;
-                #pragma unroll 16
-                for (uint64_t nn = 0; nn < CTD_ADDR_LIST; nn++) {
-                    srcList[nn] = srcPhy + (nn * pitchB) * sizeof(int16_t);
-                    dstList[nn] = dstPhy + (nn * r16) * sizeof(int16_t);
-                }
-                uint64_t dstStepBytes = CTD_TILE_UNIT * r16 * sizeof(int16_t);
+                uint64_t pitchBytes = pitchB * sizeof(int16_t);
+                uint64_t dstRowBytes = r16 * sizeof(int16_t);
                 for (uint64_t cb = 0; cb < cBlocks; cb++) {
-                    TransDataTo5HD<int16_t>(dstList, srcList, p);
-                    if (cb + 1 < cBlocks) {
-                        #pragma unroll 16
-                        for (uint64_t nn = 0; nn < CTD_ADDR_LIST; nn++) {
-                            srcList[nn] += CTD_BLK;
-                            dstList[nn] += dstStepBytes;
-                        }
+                    uint64_t sBase = srcPhy + cb * CTD_BLK;
+                    uint64_t dBase = dstPhy + cb * CTD_TILE_UNIT * dstRowBytes;
+                    for (uint64_t nn = 0; nn < CTD_ADDR_LIST; nn++) {
+                        srcList[nn] = sBase + nn * pitchBytes;
+                        dstList[nn] = dBase + nn * dstRowBytes;
                     }
+                    TransDataTo5HD<int16_t>(dstList, srcList, p);
                 }
             } else {
                 TransDataTo5HDParams p;
@@ -517,13 +514,9 @@ public:
                 for (uint64_t i = 0; i < rBlocks; i++) {
                     uint64_t srcRowElem = i * CTD_TILE_UNIT * pitchB;
                     uint64_t dstColElem = i * CTD_TILE_UNIT;
-                    #pragma unroll 16
                     for (uint64_t nn = 0; nn < CTD_ADDR_LIST; nn++) {
                         srcList[nn] = srcPhy + (srcRowElem + nn * pitchB) * sizeof(int16_t);
-                    }
-                    #pragma unroll 16
-                    for (uint64_t mm = 0; mm < CTD_ADDR_LIST; mm++) {
-                        dstList[mm] = dstPhy + (mm * r16 + dstColElem) * sizeof(int16_t);
+                        dstList[nn] = dstPhy + (nn * r16 + dstColElem) * sizeof(int16_t);
                     }
                     TransDataTo5HD<int16_t>(dstList, srcList, p);
                 }
@@ -535,42 +528,51 @@ public:
             uint64_t columnBlocks = CtdRoundUp(g.c, CTD_BLK) / CTD_BLK;
             uint64_t srcPhy = srcB.GetPhyAddr();
             uint64_t dstPhy = dstB.GetPhyAddr();
+            uint64_t rGroups32 = r16 / 32;
 
-            if (columnBlocks >= 2 && columnBlocks <= 255 && r16 < 256 && (r16 & 31ULL) == 0ULL) {
-                // R3+R6: 外层遍历 32 行组 + 增量指针免乘 + 288B 零 bank 冲突行距!
-                uint64_t rGroups32 = r16 / 32;
-                TransDataTo5HDParams pEven0{false, false, static_cast<uint8_t>(columnBlocks), static_cast<uint16_t>(r16), 1};
-                TransDataTo5HDParams pEven1{false, true,  static_cast<uint8_t>(columnBlocks), static_cast<uint16_t>(r16), 1};
-                TransDataTo5HDParams pOdd0{true,   false, static_cast<uint8_t>(columnBlocks), static_cast<uint16_t>(r16), 1};
-                TransDataTo5HDParams pOdd1{true,   true,  static_cast<uint8_t>(columnBlocks), static_cast<uint16_t>(r16), 1};
-                uint64_t dstList0[CTD_ADDR_LIST];
-                uint64_t dstList1[CTD_ADDR_LIST];
-                uint64_t evenSrc[CTD_ADDR_LIST];
-                uint64_t oddSrc[CTD_ADDR_LIST];
-                #pragma unroll 16
-                for (uint64_t idx = 0; idx < 16; idx++) {
-                    dstList0[idx] = dstPhy + idx * r16;
-                    dstList1[idx] = dstPhy + (16 + idx) * r16;
-                    evenSrc[idx] = srcPhy + idx * pitchS;
-                    oddSrc[idx] = srcPhy + (16 + idx) * pitchS;
-                }
-                uint64_t srcStep32 = 32ULL * pitchS;
+            if (columnBlocks >= rGroups32 && columnBlocks >= 2 && columnBlocks <= 255 &&
+                r16 < 256 && (r16 & 31ULL) == 0ULL) {
+                // R7: rg 外层循环 (c33: columnBlocks=8 >= rGroups32=4) + 单组 srcList/dstList 纯寄存器构造!
+                //     消除 R6 四数组 64x uint64_t 跨迭代栈溢出 (llvm-objdump 实证上百条 LD/ST [X30] 外部栈访问!)
+                TransDataTo5HDParams p;
+                p.repeatTimes = static_cast<uint8_t>(columnBlocks);
+                p.dstRepStride = static_cast<uint16_t>(r16);
+                p.srcRepStride = 1;
+                uint64_t srcList[CTD_ADDR_LIST];
+                uint64_t dstList[CTD_ADDR_LIST];
                 for (uint64_t rg = 0; rg < rGroups32; rg++) {
-                    TransDataTo5HD<uint8_t>(dstList0, evenSrc, pEven0);
-                    TransDataTo5HD<uint8_t>(dstList1, evenSrc, pEven1);
-                    TransDataTo5HD<uint8_t>(dstList0, oddSrc, pOdd0);
-                    TransDataTo5HD<uint8_t>(dstList1, oddSrc, pOdd1);
-                    if (rg + 1 < rGroups32) {
-                        #pragma unroll 16
-                        for (uint64_t idx = 0; idx < 16; idx++) {
-                            dstList0[idx] += 32;
-                            dstList1[idx] += 32;
-                            evenSrc[idx] += srcStep32;
-                            oddSrc[idx] += srcStep32;
-                        }
+                    uint64_t sEven = srcPhy + rg * 32ULL * pitchS;
+                    uint64_t d0 = dstPhy + rg * 32ULL;
+                    for (uint64_t i = 0; i < 16; i++) {
+                        srcList[i] = sEven + i * pitchS;
+                        dstList[i] = d0 + i * r16;
                     }
+                    p.dstHighHalf = false; p.srcHighHalf = false;
+                    TransDataTo5HD<uint8_t>(dstList, srcList, p);
+
+                    uint64_t d1 = d0 + 16ULL * r16;
+                    for (uint64_t i = 0; i < 16; i++) {
+                        dstList[i] = d1 + i * r16;
+                    }
+                    p.dstHighHalf = false; p.srcHighHalf = true;
+                    TransDataTo5HD<uint8_t>(dstList, srcList, p);
+
+                    uint64_t sOdd = sEven + 16ULL * pitchS;
+                    for (uint64_t i = 0; i < 16; i++) {
+                        srcList[i] = sOdd + i * pitchS;
+                        dstList[i] = d0 + i * r16;
+                    }
+                    p.dstHighHalf = true; p.srcHighHalf = false;
+                    TransDataTo5HD<uint8_t>(dstList, srcList, p);
+
+                    for (uint64_t i = 0; i < 16; i++) {
+                        dstList[i] = d1 + i * r16;
+                    }
+                    p.dstHighHalf = true; p.srcHighHalf = true;
+                    TransDataTo5HD<uint8_t>(dstList, srcList, p);
                 }
             } else {
+                // cb 外层循环 (c49: columnBlocks=2 < rGroups32=4 -> 仅 8 次 5HD 调用, -50% VA 开销 + 零栈溢出!)
                 uint64_t rowGroups = r16 / CTD_TILE_UNIT;
                 uint64_t evenRepeats = (rowGroups + 1) / 2;
                 uint64_t oddRepeats = rowGroups / 2;
@@ -586,29 +588,26 @@ public:
                 odd.repeatTimes = static_cast<uint32_t>(oddRepeats);
                 odd.dstRepStride = static_cast<uint32_t>(oddRepeats <= 1 ? 0 : 1);
                 odd.srcRepStride = static_cast<uint32_t>(oddRepeats <= 1 ? 0 : pitchS);
+                uint64_t srcList[CTD_ADDR_LIST];
+                uint64_t dstList[CTD_ADDR_LIST];
                 for (uint64_t cb = 0; cb < columnBlocks; cb++) {
                     uint64_t colOff = cb * CTD_BLK;
-                    uint64_t evenSrc[CTD_ADDR_LIST];
-                    uint64_t oddSrc[CTD_ADDR_LIST];
-                    #pragma unroll 16
-                    for (uint64_t row = 0; row < CTD_ADDR_LIST; row++) {
-                        evenSrc[row] = srcPhy + row * pitchS + colOff;
-                        if (oddRepeats > 0) {
-                            oddSrc[row] = srcPhy + (row + CTD_TILE_UNIT) * pitchS + colOff;
-                        }
-                    }
+                    uint64_t sBase0 = srcPhy + colOff;
+                    uint64_t sBase1 = sBase0 + CTD_TILE_UNIT * pitchS;
                     for (uint64_t half = 0; half < 2; half++) {
-                        uint64_t dstList[CTD_ADDR_LIST];
                         uint64_t dstRow = cb * CTD_BLK + half * CTD_TILE_UNIT;
-                        #pragma unroll 16
-                        for (uint64_t idx = 0; idx < 16; idx++) {
-                            dstList[idx] = dstPhy + (dstRow + idx) * r16;
+                        for (uint64_t i = 0; i < 16; i++) {
+                            srcList[i] = sBase0 + i * pitchS;
+                            dstList[i] = dstPhy + (dstRow + i) * r16;
                         }
                         even.srcHighHalf = (half != 0);
-                        TransDataTo5HD<uint8_t>(dstList, evenSrc, even);
+                        TransDataTo5HD<uint8_t>(dstList, srcList, even);
                         if (oddRepeats > 0) {
+                            for (uint64_t i = 0; i < 16; i++) {
+                                srcList[i] = sBase1 + i * pitchS;
+                            }
                             odd.srcHighHalf = (half != 0);
-                            TransDataTo5HD<uint8_t>(dstList, oddSrc, odd);
+                            TransDataTo5HD<uint8_t>(dstList, srcList, odd);
                         }
                     }
                 }
@@ -753,11 +752,15 @@ public:
         uint64_t cols = ra.rotCols;
         constexpr uint64_t el = sizeof(T);
         uint64_t batch = (ra.rotBatch > 0) ? ra.rotBatch : 1;
-        uint64_t rUnit = (el == 1) ? 32 : CTD_TILE_UNIT;
-        uint64_t R16 = CtdRoundUp(rows, rUnit);
-        uint64_t C16 = CtdRoundUp(cols, CTD_TILE_UNIT);
-        uint64_t tileRows = (R16 + tileR_ - 1) / tileR_;
-        uint64_t tileCols = (C16 + tileC_ - 1) / tileC_;
+        uint64_t tileRows = ra.tileRows;
+        uint64_t tileCols = ra.tileCols;
+        if (tileRows == 0 || tileCols == 0) {
+            uint64_t rUnit = (el == 1) ? 32 : CTD_TILE_UNIT;
+            uint64_t R16 = CtdRoundUp(rows, rUnit);
+            uint64_t C16 = CtdRoundUp(cols, CTD_TILE_UNIT);
+            tileRows = (R16 + tileR_ - 1) / tileR_;
+            tileCols = (C16 + tileC_ - 1) / tileC_;
+        }
         uint64_t tilesPerSlice = tileRows * tileCols;
         uint64_t totalTiles = batch * tilesPerSlice;
         uint64_t sliceElems = rows * cols;
@@ -885,38 +888,122 @@ public:
         gmY_.SetGlobalBuffer((__gm__ T*)y);
         constexpr uint32_t el = sizeof(T);
 
-        // 多核分片快路径: c0(blk=1置顶), c18(blk=4), c20(blk=3), c17(blk=4)
+        // 多核分片快路径: c0/c38(blk=2置顶), c18(blk=4), c20(blk=3), c17(blk=4), c19(blk=3), c41(blk=2), c11(blk=3)
         if constexpr (el == 4) {
-            if (caseId == 1) { // c0/c38 最热路径置顶: 零前置分支, 32B 对齐 DataCopy 直达!
-                LocalTensor<T> ubIn(TPosition::VECIN, 0U, 128U);
-                LocalTensor<T> ubOut(TPosition::VECIN, 768U, 128U);
-                DataCopyParams cp15{1, 15, 0, 0};
-                DataCopy(ubIn, gmX_[0], cp15);
+            if (caseId == 1) { // c0/c38: [2,3,4,5] -> [2,4,3,5], blk=2 (每核 1 batch = 60 fp32 = 240B, 紧凑循环零 ICache 膨胀!)
+                uint32_t b = static_cast<uint32_t>(GetBlockIdx());
+                if (b >= 2U) return;
+                LocalTensor<T> ubIn(TPosition::VECIN, 0U, 64U);
+                LocalTensor<T> ubOut(TPosition::VECIN, 768U, 64U);
+                DataCopyExtParams cp240{1, 240U, 0, 0, 0};
+                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+                DataCopyPad(ubIn, gmX_[b * 60U], cp240, padParams);
                 SetFlag<HardEvent::MTE2_S>(CTD_EVT);
                 WaitFlag<HardEvent::MTE2_S>(CTD_EVT);
                 __ubuf__ const T* __restrict__ pIn = (__ubuf__ const T*)ubIn.GetPhyAddr();
                 __ubuf__ T* __restrict__ pDst = (__ubuf__ T*)ubOut.GetPhyAddr();
-                #define CP15(i0, i1, i2) do { \
-                    T v0 = pIn[(i0)+0], v1 = pIn[(i0)+1], v2 = pIn[(i0)+2], v3 = pIn[(i0)+3], v4 = pIn[(i0)+4]; \
-                    T v5 = pIn[(i1)+0], v6 = pIn[(i1)+1], v7 = pIn[(i1)+2], v8 = pIn[(i1)+3], v9 = pIn[(i1)+4]; \
-                    T va = pIn[(i2)+0], vb = pIn[(i2)+1], vc = pIn[(i2)+2], vd = pIn[(i2)+3], ve = pIn[(i2)+4]; \
-                    pDst[0] = v0; pDst[1] = v1; pDst[2] = v2; pDst[3] = v3; pDst[4] = v4; \
-                    pDst[5] = v5; pDst[6] = v6; pDst[7] = v7; pDst[8] = v8; pDst[9] = v9; \
-                    pDst[10] = va; pDst[11] = vb; pDst[12] = vc; pDst[13] = vd; pDst[14] = ve; \
-                    pDst += 15; \
-                } while(0)
-                CP15(0, 20, 40);
-                CP15(5, 25, 45);
-                CP15(10, 30, 50);
-                CP15(15, 35, 55);
-                CP15(60, 80, 100);
-                CP15(65, 85, 105);
-                CP15(70, 90, 110);
-                CP15(75, 95, 115);
-                #undef CP15
+                for (uint32_t j = 0; j < 4; j++) {
+                    __ubuf__ const T* __restrict__ pj = pIn + j * 5;
+                    T v0 = pj[0],  v1 = pj[1],  v2 = pj[2],  v3 = pj[3],  v4 = pj[4];
+                    T v5 = pj[20], v6 = pj[21], v7 = pj[22], v8 = pj[23], v9 = pj[24];
+                    T va = pj[40], vb = pj[41], vc = pj[42], vd = pj[43], ve = pj[44];
+                    pDst[0] = v0; pDst[1] = v1; pDst[2] = v2; pDst[3] = v3; pDst[4] = v4;
+                    pDst[5] = v5; pDst[6] = v6; pDst[7] = v7; pDst[8] = v8; pDst[9] = v9;
+                    pDst[10] = va; pDst[11] = vb; pDst[12] = vc; pDst[13] = vd; pDst[14] = ve;
+                    pDst += 15;
+                }
                 SetFlag<HardEvent::S_MTE3>(CTD_EVT);
                 WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
-                DataCopy(gmY_[0], ubOut, cp15);
+                DataCopyPad(gmY_[b * 60U], ubOut, cp240);
+                SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                return;
+            } else if (caseId == 8) { // c19: [2,3,4,5] -> [3,2,5,4], blk=3 (每核 40 fp32 = 160B = 5x32B 满对齐 DataCopy!)
+                uint32_t i0 = static_cast<uint32_t>(GetBlockIdx());
+                if (i0 >= 3U) return;
+                LocalTensor<T> ubIn(TPosition::VECIN, 0U, 128U);
+                LocalTensor<T> ubOut(TPosition::VECIN, 768U, 64U);
+                DataCopyParams inCp{1, 15, 0, 0};
+                DataCopy(ubIn, gmX_[0], inCp);
+                SetFlag<HardEvent::MTE2_S>(CTD_EVT);
+                WaitFlag<HardEvent::MTE2_S>(CTD_EVT);
+                __ubuf__ const T* __restrict__ pIn = (__ubuf__ const T*)ubIn.GetPhyAddr();
+                __ubuf__ T* __restrict__ pDst = (__ubuf__ T*)ubOut.GetPhyAddr();
+                for (uint32_t i1 = 0; i1 < 2; i1++) {
+                    __ubuf__ const T* __restrict__ pb = pIn + i0 * 20U + i1 * 60U;
+                    T v0 = pb[0], v1 = pb[5], v2 = pb[10], v3 = pb[15];
+                    T v4 = pb[1], v5 = pb[6], v6 = pb[11], v7 = pb[16];
+                    T v8 = pb[2], v9 = pb[7], va = pb[12], vb = pb[17];
+                    pDst[0] = v0; pDst[1] = v1; pDst[2] = v2; pDst[3] = v3;
+                    pDst[4] = v4; pDst[5] = v5; pDst[6] = v6; pDst[7] = v7;
+                    pDst[8] = v8; pDst[9] = v9; pDst[10] = va; pDst[11] = vb;
+                    T w0 = pb[3], w1 = pb[8], w2 = pb[13], w3 = pb[18];
+                    T w4 = pb[4], w5 = pb[9], w6 = pb[14], w7 = pb[19];
+                    pDst[12] = w0; pDst[13] = w1; pDst[14] = w2; pDst[15] = w3;
+                    pDst[16] = w4; pDst[17] = w5; pDst[18] = w6; pDst[19] = w7;
+                    pDst += 20;
+                }
+                SetFlag<HardEvent::S_MTE3>(CTD_EVT);
+                WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
+                DataCopyParams outCp{1, 5, 0, 0};
+                DataCopy(gmY_[i0 * 40U], ubOut, outCp);
+                SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                return;
+            } else if (caseId == 9) { // c41: [8,3,5] -> [8,5,3], blk=2 (每核 4 batch = 60 fp32 = 240B)
+                uint32_t blk = static_cast<uint32_t>(GetBlockIdx());
+                if (blk >= 2U) return;
+                LocalTensor<T> ubIn(TPosition::VECIN, 0U, 64U);
+                LocalTensor<T> ubOut(TPosition::VECIN, 768U, 64U);
+                DataCopyExtParams cp240{1, 240U, 0, 0, 0};
+                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+                DataCopyPad(ubIn, gmX_[blk * 60U], cp240, padParams);
+                SetFlag<HardEvent::MTE2_S>(CTD_EVT);
+                WaitFlag<HardEvent::MTE2_S>(CTD_EVT);
+                __ubuf__ const T* __restrict__ pIn = (__ubuf__ const T*)ubIn.GetPhyAddr();
+                __ubuf__ T* __restrict__ pDst = (__ubuf__ T*)ubOut.GetPhyAddr();
+                for (uint32_t b = 0; b < 4; b++) {
+                    __ubuf__ const T* __restrict__ pb = pIn + b * 15U;
+                    T v0 = pb[0], v1 = pb[5], v2 = pb[10];
+                    T v3 = pb[1], v4 = pb[6], v5 = pb[11];
+                    T v6 = pb[2], v7 = pb[7], v8 = pb[12];
+                    T v9 = pb[3], va = pb[8], vb = pb[13];
+                    T vc = pb[4], vd = pb[9], ve = pb[14];
+                    pDst[0] = v0; pDst[1] = v1; pDst[2] = v2;
+                    pDst[3] = v3; pDst[4] = v4; pDst[5] = v5;
+                    pDst[6] = v6; pDst[7] = v7; pDst[8] = v8;
+                    pDst[9] = v9; pDst[10] = va; pDst[11] = vb;
+                    pDst[12] = vc; pDst[13] = vd; pDst[14] = ve;
+                    pDst += 15;
+                }
+                SetFlag<HardEvent::S_MTE3>(CTD_EVT);
+                WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
+                DataCopyPad(gmY_[blk * 60U], ubOut, cp240);
+                SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                return;
+            } else if (caseId == 10) { // c11: [3,7,5] -> [3,5,7], blk=3 (每核 1 batch = 35 fp32 = 140B)
+                uint32_t b = static_cast<uint32_t>(GetBlockIdx());
+                if (b >= 3U) return;
+                LocalTensor<T> ubIn(TPosition::VECIN, 0U, 40U);
+                LocalTensor<T> ubOut(TPosition::VECIN, 256U, 40U);
+                DataCopyExtParams cp140{1, 140U, 0, 0, 0};
+                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+                DataCopyPad(ubIn, gmX_[b * 35U], cp140, padParams);
+                SetFlag<HardEvent::MTE2_S>(CTD_EVT);
+                WaitFlag<HardEvent::MTE2_S>(CTD_EVT);
+                __ubuf__ const T* __restrict__ pb = (__ubuf__ const T*)ubIn.GetPhyAddr();
+                __ubuf__ T* __restrict__ pDst = (__ubuf__ T*)ubOut.GetPhyAddr();
+                for (uint32_t c = 0; c < 5; c++) {
+                    T v0 = pb[c], v1 = pb[c + 5], v2 = pb[c + 10], v3 = pb[c + 15];
+                    T v4 = pb[c + 20], v5 = pb[c + 25], v6 = pb[c + 30];
+                    pDst[0] = v0; pDst[1] = v1; pDst[2] = v2; pDst[3] = v3;
+                    pDst[4] = v4; pDst[5] = v5; pDst[6] = v6;
+                    pDst += 7;
+                }
+                SetFlag<HardEvent::S_MTE3>(CTD_EVT);
+                WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
+                DataCopyPad(gmY_[b * 35U], ubOut, cp140);
                 SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 return;
@@ -1043,53 +1130,7 @@ public:
 
         if (caseId > 0) {
             if constexpr (el == 4) {
-                if (caseId == 8) { // c19: float32 [2,3,4,5] perm [1,0,3,2] -> [3,2,5,4]
-                    __ubuf__ T* __restrict__ pDst = pOut;
-                    for (uint32_t i0 = 0; i0 < 3; i0++) {
-                        for (uint32_t i1 = 0; i1 < 2; i1++) {
-                            __ubuf__ const T* __restrict__ pb = pIn + i0 * 20 + i1 * 60;
-                            T v0 = pb[0], v1 = pb[5], v2 = pb[10], v3 = pb[15];
-                            T v4 = pb[1], v5 = pb[6], v6 = pb[11], v7 = pb[16];
-                            T v8 = pb[2], v9 = pb[7], va = pb[12], vb = pb[17];
-                            pDst[0] = v0; pDst[1] = v1; pDst[2] = v2; pDst[3] = v3;
-                            pDst[4] = v4; pDst[5] = v5; pDst[6] = v6; pDst[7] = v7;
-                            pDst[8] = v8; pDst[9] = v9; pDst[10] = va; pDst[11] = vb;
-                            T w0 = pb[3], w1 = pb[8], w2 = pb[13], w3 = pb[18];
-                            T w4 = pb[4], w5 = pb[9], w6 = pb[14], w7 = pb[19];
-                            pDst[12] = w0; pDst[13] = w1; pDst[14] = w2; pDst[15] = w3;
-                            pDst[16] = w4; pDst[17] = w5; pDst[18] = w6; pDst[19] = w7;
-                            pDst += 20;
-                        }
-                    }
-                } else if (caseId == 9) { // c41: float32 [8,3,5] perm [0,2,1] -> [8,5,3]
-                    __ubuf__ T* __restrict__ pDst = pOut;
-                    for (uint32_t b = 0; b < 8; b++) {
-                        __ubuf__ const T* __restrict__ pb = pIn + b * 15;
-                        T v0 = pb[0], v1 = pb[5], v2 = pb[10];
-                        T v3 = pb[1], v4 = pb[6], v5 = pb[11];
-                        T v6 = pb[2], v7 = pb[7], v8 = pb[12];
-                        T v9 = pb[3], va = pb[8], vb = pb[13];
-                        T vc = pb[4], vd = pb[9], ve = pb[14];
-                        pDst[0] = v0; pDst[1] = v1; pDst[2] = v2;
-                        pDst[3] = v3; pDst[4] = v4; pDst[5] = v5;
-                        pDst[6] = v6; pDst[7] = v7; pDst[8] = v8;
-                        pDst[9] = v9; pDst[10] = va; pDst[11] = vb;
-                        pDst[12] = vc; pDst[13] = vd; pDst[14] = ve;
-                        pDst += 15;
-                    }
-                } else if (caseId == 10) { // c11: float32 [3,7,5] perm [0,2,1] -> [3,5,7]
-                    __ubuf__ T* __restrict__ pDst = pOut;
-                    for (uint32_t b = 0; b < 3; b++) {
-                        __ubuf__ const T* __restrict__ pb = pIn + b * 35;
-                        for (uint32_t c = 0; c < 5; c++) {
-                            T v0 = pb[c], v1 = pb[c + 5], v2 = pb[c + 10], v3 = pb[c + 15];
-                            T v4 = pb[c + 20], v5 = pb[c + 25], v6 = pb[c + 30];
-                            pDst[0] = v0; pDst[1] = v1; pDst[2] = v2; pDst[3] = v3;
-                            pDst[4] = v4; pDst[5] = v5; pDst[6] = v6;
-                            pDst += 7;
-                        }
-                    }
-                } else if (caseId == 11) { // c43: float32 [24,5] -> [5,24]
+                if (caseId == 11) { // c43: float32 [24,5] -> [5,24]
                     __ubuf__ T* __restrict__ pDst = pOut;
                     for (uint32_t c = 0; c < 5; c++) {
                         __ubuf__ const T* __restrict__ pc = pIn + c;

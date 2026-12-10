@@ -285,7 +285,8 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         tiling->rotBatch = fastMicroId;
         context->SetTilingKey(GET_TPL_TILING_KEY(sizeClass)); // schStrat=0 (MICRO+COPY_SINGLE)
         uint32_t microBlk = (fastMicroId == 6 || fastMicroId == 16) ? 4U
-                          : ((fastMicroId == 7) ? 3U : 1U);
+                          : ((fastMicroId == 7 || fastMicroId == 8 || fastMicroId == 10) ? 3U
+                          : ((fastMicroId == 1 || fastMicroId == 9) ? 2U : 1U));
         context->SetBlockDim(microBlk);
         return ge::GRAPH_SUCCESS;
     }
@@ -598,7 +599,8 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     if (strategy == CTD_STRAT_MICRO) {
         tiling->rotBatch = microCaseId;
         workUnits = (microCaseId == 6 || microCaseId == 16) ? 4
-                  : ((microCaseId == 7) ? 3 : 1);
+                  : ((microCaseId == 7 || microCaseId == 8 || microCaseId == 10) ? 3
+                  : ((microCaseId == 1 || microCaseId == 9) ? 2 : 1));
     } else if (strategy == CTD_STRAT_COPY) {
         // H39(R11d): 小拷贝按 8KB 分块限核 — tiny 拷贝铺满 20 核时 launch+尾屏障是净开销
         int diagMode = kProbeModeNow;
@@ -846,6 +848,14 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         }
         tiling->rotTileR = sideR;  // H13 字段启用: host/kernel 单一事实源, 消除双份计算漂移
         tiling->rotTileC = sideC;
+        // R7: 预计算 tileRows/tileCols 写入 ROT 未用槽位 outLayout[0..1] (offset 68/72), 消除 kernel 入口 2 次 64-bit DIV!
+        uint64_t rUnitFinal = (tiling->elSize == 1) ? 32 : CTD_TILE_UNIT;
+        uint64_t R16Final = (rows + rUnitFinal - 1) / rUnitFinal * rUnitFinal;
+        uint64_t C16Final = (cols + CTD_TILE_UNIT - 1) / CTD_TILE_UNIT * CTD_TILE_UNIT;
+        uint64_t effTileR = (sideR >= CTD_TILE_UNIT) ? sideR : CTD_TILE_UNIT;
+        uint64_t effTileC = (sideC >= CTD_TILE_UNIT) ? sideC : CTD_TILE_UNIT;
+        tiling->outLayout[0] = static_cast<uint32_t>((R16Final + effTileR - 1) / effTileR);
+        tiling->outLayout[1] = static_cast<uint32_t>((C16Final + effTileC - 1) / effTileC);
     }
 
     if (workUnits == 0) {
