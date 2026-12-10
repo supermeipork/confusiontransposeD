@@ -74,12 +74,20 @@ __aicore__ inline void CtdCopySingle(GM_ADDR x, GM_ADDR y, uint64_t bytes, uint6
     gmX.SetGlobalBuffer((__gm__ T*)x);
     gmY.SetGlobalBuffer((__gm__ T*)y);
     LocalTensor<T> ub(TPosition::VECIN, 0U, static_cast<uint32_t>(ubSize / 2 / el));
-    DataCopyExtParams cp{1, static_cast<uint32_t>(bytes), 0, 0, 0};
-    DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-    DataCopyPad(ub, gmX[0], cp, padParams);
-    SetFlag<HardEvent::MTE2_MTE3>(CTD_EVT);
-    WaitFlag<HardEvent::MTE2_MTE3>(CTD_EVT);
-    DataCopyPad(gmY[0], ub, cp);
+    if ((bytes & 31ULL) == 0ULL && (bytes >> 5) <= 65535ULL) {
+        DataCopyParams cp{1, static_cast<uint16_t>(bytes >> 5), 0, 0};
+        DataCopy(ub, gmX[0], cp);
+        SetFlag<HardEvent::MTE2_MTE3>(CTD_EVT);
+        WaitFlag<HardEvent::MTE2_MTE3>(CTD_EVT);
+        DataCopy(gmY[0], ub, cp);
+    } else {
+        DataCopyExtParams cp{1, static_cast<uint32_t>(bytes), 0, 0, 0};
+        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+        DataCopyPad(ub, gmX[0], cp, padParams);
+        SetFlag<HardEvent::MTE2_MTE3>(CTD_EVT);
+        WaitFlag<HardEvent::MTE2_MTE3>(CTD_EVT);
+        DataCopyPad(gmY[0], ub, cp);
+    }
     SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
     WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
 }
@@ -406,6 +414,7 @@ public:
         uint64_t outRowBytes;
         uint64_t srcOff;
         uint64_t dstOff;
+        uint32_t inUbPadBlocks;
     };
 
     __aicore__ inline TileGeom BuildGeom(uint64_t bIdx, uint64_t tr, uint64_t tc,
@@ -430,7 +439,16 @@ public:
             g.c = tileC_;
         }
         g.r16 = CtdRoundUp(g.r, (el == 1) ? 32 : CTD_TILE_UNIT);
-        g.inRowBytes = CtdRoundUp(g.c * el, CTD_BLK);
+        uint64_t baseInRowBytes = CtdRoundUp(g.c * el, CTD_BLK);
+        // R6: 消除 512B UB bank-group 冲突 (实测 c33 256B 行距触发 13.6% bankgroup + 3.7% bank 冲突)
+        //     当多行跨步搬入且行宽为 256B (512B半周期) 时, UB 每行补 +32B (288B -> 16 bank 零冲突!)
+        g.inUbPadBlocks = 0U;
+        if (el == 1 && g.c < cols && (baseInRowBytes & 511ULL) == 256ULL &&
+            (g.r * (baseInRowBytes + CTD_BLK)) <= slotBytes_) {
+            g.inUbPadBlocks = 1U;
+            baseInRowBytes += CTD_BLK;
+        }
+        g.inRowBytes = baseInRowBytes;
         g.outRowBytes = g.r16 * el;
         g.srcOff = bIdx * sliceElems + row0 * cols + col0;
         g.dstOff = bIdx * sliceElems + col0 * rows + row0;
@@ -461,38 +479,65 @@ public:
             uint64_t pitchB = inRowBytes / 2;
             uint64_t srcList[CTD_ADDR_LIST];
             uint64_t dstList[CTD_ADDR_LIST];
-            TransDataTo5HDParams p;
-            p.dstHighHalf = false;
-            p.srcHighHalf = false;
-            p.repeatTimes = static_cast<uint32_t>(pitchB / CTD_TILE_UNIT);
-            p.srcRepStride = static_cast<uint32_t>(p.repeatTimes <= 1 ? 0 : 1);
-            p.dstRepStride = static_cast<uint32_t>(p.repeatTimes <= 1 ? 0 : r16);
             uint64_t srcPhy = srcB.GetPhyAddr();
             uint64_t dstPhy = dstB.GetPhyAddr();
-            for (uint64_t i = 0; i < r16 / CTD_TILE_UNIT; i++) {
-                uint64_t srcRowElem = i * CTD_TILE_UNIT * pitchB;
-                uint64_t dstColElem = i * CTD_TILE_UNIT;
+            uint64_t rBlocks = r16 / CTD_TILE_UNIT;
+            uint64_t cBlocks = pitchB / CTD_TILE_UNIT;
+            if (cBlocks < rBlocks && rBlocks >= 2 && rBlocks <= 255) {
+                // R6: cb 外层循环 (如 c32 256x64: 5HD 调用 16->4 次 -75% VA 标量开销; c30 128x64: 8->4 次)
+                TransDataTo5HDParams p;
+                p.dstHighHalf = false;
+                p.srcHighHalf = false;
+                p.repeatTimes = static_cast<uint32_t>(rBlocks);
+                p.srcRepStride = static_cast<uint32_t>(pitchB);
+                p.dstRepStride = 1U;
                 #pragma unroll 16
                 for (uint64_t nn = 0; nn < CTD_ADDR_LIST; nn++) {
-                    srcList[nn] = srcPhy + (srcRowElem + nn * pitchB) * sizeof(int16_t);
+                    srcList[nn] = srcPhy + (nn * pitchB) * sizeof(int16_t);
+                    dstList[nn] = dstPhy + (nn * r16) * sizeof(int16_t);
                 }
-                #pragma unroll 16
-                for (uint64_t mm = 0; mm < CTD_ADDR_LIST; mm++) {
-                    dstList[mm] = dstPhy + (mm * r16 + dstColElem) * sizeof(int16_t);
+                uint64_t dstStepBytes = CTD_TILE_UNIT * r16 * sizeof(int16_t);
+                for (uint64_t cb = 0; cb < cBlocks; cb++) {
+                    TransDataTo5HD<int16_t>(dstList, srcList, p);
+                    if (cb + 1 < cBlocks) {
+                        #pragma unroll 16
+                        for (uint64_t nn = 0; nn < CTD_ADDR_LIST; nn++) {
+                            srcList[nn] += CTD_BLK;
+                            dstList[nn] += dstStepBytes;
+                        }
+                    }
                 }
-                TransDataTo5HD<int16_t>(dstList, srcList, p);
+            } else {
+                TransDataTo5HDParams p;
+                p.dstHighHalf = false;
+                p.srcHighHalf = false;
+                p.repeatTimes = static_cast<uint32_t>(cBlocks);
+                p.srcRepStride = static_cast<uint32_t>(p.repeatTimes <= 1 ? 0 : 1);
+                p.dstRepStride = static_cast<uint32_t>(p.repeatTimes <= 1 ? 0 : r16);
+                for (uint64_t i = 0; i < rBlocks; i++) {
+                    uint64_t srcRowElem = i * CTD_TILE_UNIT * pitchB;
+                    uint64_t dstColElem = i * CTD_TILE_UNIT;
+                    #pragma unroll 16
+                    for (uint64_t nn = 0; nn < CTD_ADDR_LIST; nn++) {
+                        srcList[nn] = srcPhy + (srcRowElem + nn * pitchB) * sizeof(int16_t);
+                    }
+                    #pragma unroll 16
+                    for (uint64_t mm = 0; mm < CTD_ADDR_LIST; mm++) {
+                        dstList[mm] = dstPhy + (mm * r16 + dstColElem) * sizeof(int16_t);
+                    }
+                    TransDataTo5HD<int16_t>(dstList, srcList, p);
+                }
             }
         } else if constexpr (schMode == 0) {
             LocalTensor<uint8_t> srcB = ubSrc.template ReinterpretCast<uint8_t>();
             LocalTensor<uint8_t> dstB = ubOut.template ReinterpretCast<uint8_t>();
             uint64_t pitchS = inRowBytes;
-            uint64_t columnBlocks = inRowBytes / CTD_BLK;
+            uint64_t columnBlocks = CtdRoundUp(g.c, CTD_BLK) / CTD_BLK;
             uint64_t srcPhy = srcB.GetPhyAddr();
             uint64_t dstPhy = dstB.GetPhyAddr();
 
             if (columnBlocks >= 2 && columnBlocks <= 255 && r16 < 256 && (r16 & 31ULL) == 0ULL) {
-                // R3: 外层遍历 32 行组 (rg=0..r16/32-1), 内层 repeatTimes=columnBlocks 一次扫完全列!
-                // c33 (128x416): 5HD 调用 52->16 次 (-69%), c49 (32x64): 仅 4 次!
+                // R3+R6: 外层遍历 32 行组 + 增量指针免乘 + 288B 零 bank 冲突行距!
                 uint64_t rGroups32 = r16 / 32;
                 TransDataTo5HDParams pEven0{false, false, static_cast<uint8_t>(columnBlocks), static_cast<uint16_t>(r16), 1};
                 TransDataTo5HDParams pEven1{false, true,  static_cast<uint8_t>(columnBlocks), static_cast<uint16_t>(r16), 1};
@@ -500,28 +545,29 @@ public:
                 TransDataTo5HDParams pOdd1{true,   true,  static_cast<uint8_t>(columnBlocks), static_cast<uint16_t>(r16), 1};
                 uint64_t dstList0[CTD_ADDR_LIST];
                 uint64_t dstList1[CTD_ADDR_LIST];
+                uint64_t evenSrc[CTD_ADDR_LIST];
+                uint64_t oddSrc[CTD_ADDR_LIST];
                 #pragma unroll 16
                 for (uint64_t idx = 0; idx < 16; idx++) {
                     dstList0[idx] = dstPhy + idx * r16;
                     dstList1[idx] = dstPhy + (16 + idx) * r16;
+                    evenSrc[idx] = srcPhy + idx * pitchS;
+                    oddSrc[idx] = srcPhy + (16 + idx) * pitchS;
                 }
+                uint64_t srcStep32 = 32ULL * pitchS;
                 for (uint64_t rg = 0; rg < rGroups32; rg++) {
-                    uint64_t evenSrc[CTD_ADDR_LIST];
-                    uint64_t oddSrc[CTD_ADDR_LIST];
-                    uint64_t rowBase = rg * 32;
-                    #pragma unroll 16
-                    for (uint64_t row = 0; row < 16; row++) {
-                        evenSrc[row] = srcPhy + (rowBase + row) * pitchS;
-                        oddSrc[row] = srcPhy + (rowBase + 16 + row) * pitchS;
-                    }
                     TransDataTo5HD<uint8_t>(dstList0, evenSrc, pEven0);
                     TransDataTo5HD<uint8_t>(dstList1, evenSrc, pEven1);
                     TransDataTo5HD<uint8_t>(dstList0, oddSrc, pOdd0);
                     TransDataTo5HD<uint8_t>(dstList1, oddSrc, pOdd1);
-                    #pragma unroll 16
-                    for (uint64_t idx = 0; idx < 16; idx++) {
-                        dstList0[idx] += 32;
-                        dstList1[idx] += 32;
+                    if (rg + 1 < rGroups32) {
+                        #pragma unroll 16
+                        for (uint64_t idx = 0; idx < 16; idx++) {
+                            dstList0[idx] += 32;
+                            dstList1[idx] += 32;
+                            evenSrc[idx] += srcStep32;
+                            oddSrc[idx] += srcStep32;
+                        }
                     }
                 }
             } else {
@@ -602,14 +648,26 @@ public:
 
     __aicore__ inline void CopyInTile(LocalTensor<T>& ubSrc, const TileGeom& g, uint64_t cols, uint64_t el)
     {
-        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-        if (g.c == cols && ((g.c * el) & 31U) == 0U) {
-            // 全宽且 32B 对齐: 合并为单次大突发连续 DMA(16KB~32KB), 替代 g.r 次碎块搬运
-            DataCopyExtParams inParams{1, static_cast<uint32_t>(g.r * g.c * el), 0, 0, 0};
-            DataCopyPad(ubSrc, gmX_[g.srcOff], inParams, padParams);
+        uint64_t rowBytes = g.c * el;
+        if (g.c == cols && (rowBytes & 31ULL) == 0ULL && g.inUbPadBlocks == 0U) {
+            uint64_t totalBlocks = (g.r * rowBytes) >> 5;
+            if (totalBlocks <= 65535ULL) {
+                DataCopyParams inParams{1, static_cast<uint16_t>(totalBlocks), 0, 0};
+                DataCopy(ubSrc, gmX_[g.srcOff], inParams);
+            } else {
+                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+                DataCopyExtParams inParams{1, static_cast<uint32_t>(g.r * rowBytes), 0, 0, 0};
+                DataCopyPad(ubSrc, gmX_[g.srcOff], inParams, padParams);
+            }
+        } else if ((rowBytes & 31ULL) == 0ULL && ((cols * el) & 31ULL) == 0ULL &&
+                   ((g.srcOff * el) & 31ULL) == 0ULL && (((cols - g.c) * el) >> 5) <= 65535ULL) {
+            DataCopyParams inParams{static_cast<uint16_t>(g.r), static_cast<uint16_t>(rowBytes >> 5),
+                static_cast<uint16_t>(((cols - g.c) * el) >> 5), static_cast<uint16_t>(g.inUbPadBlocks)};
+            DataCopy(ubSrc, gmX_[g.srcOff], inParams);
         } else {
-            DataCopyExtParams inParams{static_cast<uint16_t>(g.r), static_cast<uint32_t>(g.c * el),
-                static_cast<uint32_t>((cols - g.c) * el), 0, 0};
+            DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+            DataCopyExtParams inParams{static_cast<uint16_t>(g.r), static_cast<uint32_t>(rowBytes),
+                static_cast<uint32_t>((cols - g.c) * el), g.inUbPadBlocks, 0};
             DataCopyPad(ubSrc, gmX_[g.srcOff], inParams, padParams);
         }
     }
@@ -617,12 +675,23 @@ public:
     __aicore__ inline void CopyOutTile(LocalTensor<T>& ubDst, const TileGeom& g, uint64_t rows, uint64_t el)
     {
         if (g.r == g.r16) {
+            uint64_t rowBytes = g.r * el;
             if (g.r == rows) {
-                // 全高连续写出: 合并为单次大突发 DMA(16KB~36KB), 替代 g.c 次碎块搬运
-                DataCopyExtParams outParams{1, static_cast<uint32_t>(g.c * g.r * el), 0, 0, 0};
-                DataCopyPad(gmY_[g.dstOff], ubDst, outParams);
+                uint64_t totalBlocks = (g.c * rowBytes) >> 5;
+                if ((rowBytes & 31ULL) == 0ULL && totalBlocks <= 65535ULL) {
+                    DataCopyParams outParams{1, static_cast<uint16_t>(totalBlocks), 0, 0};
+                    DataCopy(gmY_[g.dstOff], ubDst, outParams);
+                } else {
+                    DataCopyExtParams outParams{1, static_cast<uint32_t>(g.c * rowBytes), 0, 0, 0};
+                    DataCopyPad(gmY_[g.dstOff], ubDst, outParams);
+                }
+            } else if ((rowBytes & 31ULL) == 0ULL && ((rows * el) & 31ULL) == 0ULL &&
+                       ((g.dstOff * el) & 31ULL) == 0ULL && (((rows - g.r) * el) >> 5) <= 65535ULL) {
+                DataCopyParams outParams{static_cast<uint16_t>(g.c), static_cast<uint16_t>(rowBytes >> 5), 0,
+                    static_cast<uint16_t>(((rows - g.r) * el) >> 5)};
+                DataCopy(gmY_[g.dstOff], ubDst, outParams);
             } else {
-                DataCopyExtParams outParams{static_cast<uint16_t>(g.c), static_cast<uint32_t>(g.r * el), 0,
+                DataCopyExtParams outParams{static_cast<uint16_t>(g.c), static_cast<uint32_t>(rowBytes), 0,
                     static_cast<uint32_t>((rows - g.r) * el), 0};
                 DataCopyPad(gmY_[g.dstOff], ubDst, outParams);
             }
@@ -638,6 +707,43 @@ public:
     {
         gmX_.SetGlobalBuffer((__gm__ T*)x);
         gmY_.SetGlobalBuffer((__gm__ T*)y);
+
+        // R6: c26 ([1008,4] fp32, blk=4) 1-burst 4KB DataCopy + 6x GatherMask<int32_t> 硬件向量转置 (零读放大!)
+        if constexpr (schMode == 2) {
+            if (ra.rotBatch == 1U && ra.rotRows == 1008U && ra.rotCols == 4U) {
+                uint32_t blk = static_cast<uint32_t>(GetBlockIdx());
+                if (blk >= 4U) return;
+                LocalTensor<T> ubIn(TPosition::VECIN, 0U, 1024U);
+                LocalTensor<T> ubTmp0(TPosition::VECIN, 4352U, 512U);
+                LocalTensor<T> ubTmp1(TPosition::VECIN, 6400U, 512U);
+                LocalTensor<T> ubOut(TPosition::VECIN, 8704U, 1024U);
+                LocalTensor<T> ubOut0(TPosition::VECIN, 8704U, 256U);
+                LocalTensor<T> ubOut1(TPosition::VECIN, 9728U, 256U);
+                LocalTensor<T> ubOut2(TPosition::VECIN, 10752U, 256U);
+                LocalTensor<T> ubOut3(TPosition::VECIN, 11776U, 256U);
+                DataCopyParams inCp{1, 126, 0, 0}; // 1008 * 4B = 4032B = 126 x 32B 满对齐单突发!
+                DataCopy(ubIn, gmX_[blk * 1008U], inCp);
+                SetFlag<HardEvent::MTE2_V>(CTD_EVT);
+                WaitFlag<HardEvent::MTE2_V>(CTD_EVT);
+                uint64_t rsvdCnt = 0;
+                GatherMaskParams gm16{1, 16, 8, 0};
+                GatherMaskParams gm8{1, 8, 8, 0};
+                GatherMask(ubTmp0, ubIn, static_cast<uint8_t>(1), false, 0U, gm16, rsvdCnt);
+                GatherMask(ubTmp1, ubIn, static_cast<uint8_t>(2), false, 0U, gm16, rsvdCnt);
+                PipeBarrier<PIPE_V>();
+                GatherMask(ubOut0, ubTmp0, static_cast<uint8_t>(1), false, 0U, gm8, rsvdCnt);
+                GatherMask(ubOut2, ubTmp0, static_cast<uint8_t>(2), false, 0U, gm8, rsvdCnt);
+                GatherMask(ubOut1, ubTmp1, static_cast<uint8_t>(1), false, 0U, gm8, rsvdCnt);
+                GatherMask(ubOut3, ubTmp1, static_cast<uint8_t>(2), false, 0U, gm8, rsvdCnt);
+                SetFlag<HardEvent::V_MTE3>(CTD_EVT);
+                WaitFlag<HardEvent::V_MTE3>(CTD_EVT);
+                DataCopyExtParams outCp{4, 1008U, 0U, 3024U, 0};
+                DataCopyPad(gmY_[blk * 252U], ubOut, outCp);
+                SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+                return;
+            }
+        }
         slotBytes_ = (ra.ubSize / 4 - 512) & ~511ULL;
         singleSlotBytes_ = (ra.ubSize / 2 - 512) & ~511ULL;
         tileR_ = (ra.rotTileR >= CTD_TILE_UNIT) ? ra.rotTileR : CTD_TILE_UNIT;
@@ -781,12 +887,11 @@ public:
 
         // 多核分片快路径: c0(blk=1置顶), c18(blk=4), c20(blk=3), c17(blk=4)
         if constexpr (el == 4) {
-            if (caseId == 1) { // c0/c38 最热路径置顶: 零前置分支, 直达首 cacheline!
+            if (caseId == 1) { // c0/c38 最热路径置顶: 零前置分支, 32B 对齐 DataCopy 直达!
                 LocalTensor<T> ubIn(TPosition::VECIN, 0U, 128U);
                 LocalTensor<T> ubOut(TPosition::VECIN, 768U, 128U);
-                DataCopyExtParams inCp{1, 480U, 0, 0, 0};
-                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-                DataCopyPad(ubIn, gmX_[0], inCp, padParams);
+                DataCopyParams cp15{1, 15, 0, 0};
+                DataCopy(ubIn, gmX_[0], cp15);
                 SetFlag<HardEvent::MTE2_S>(CTD_EVT);
                 WaitFlag<HardEvent::MTE2_S>(CTD_EVT);
                 __ubuf__ const T* __restrict__ pIn = (__ubuf__ const T*)ubIn.GetPhyAddr();
@@ -811,19 +916,17 @@ public:
                 #undef CP15
                 SetFlag<HardEvent::S_MTE3>(CTD_EVT);
                 WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
-                DataCopyExtParams outCp{1, 480U, 0, 0, 0};
-                DataCopyPad(gmY_[0], ubOut, outCp);
+                DataCopy(gmY_[0], ubOut, cp15);
                 SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 return;
-            } else if (caseId == 6) { // c18: [4, 7, 8, 3] perm [0, 2, 1, 3], blk=4 (每核独立 1 batch = 168 fp32)
+            } else if (caseId == 6) { // c18: [4, 7, 8, 3] perm [0, 2, 1, 3], blk=4 (每核独立 1 batch = 672B = 21x32B)
                 uint32_t b = static_cast<uint32_t>(GetBlockIdx());
                 if (b >= 4U) return;
                 LocalTensor<T> ubIn(TPosition::VECIN, 0U, 176U);
                 LocalTensor<T> ubOut(TPosition::VECIN, 768U, 176U);
-                DataCopyExtParams inCp{1, 672U, 0, 0, 0};
-                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-                DataCopyPad(ubIn, gmX_[b * 168U], inCp, padParams);
+                DataCopyParams cp21{1, 21, 0, 0};
+                DataCopy(ubIn, gmX_[b * 168U], cp21);
                 SetFlag<HardEvent::MTE2_S>(CTD_EVT);
                 WaitFlag<HardEvent::MTE2_S>(CTD_EVT);
                 __ubuf__ const T* __restrict__ pb = (__ubuf__ const T*)ubIn.GetPhyAddr();
@@ -848,19 +951,17 @@ public:
                 }
                 SetFlag<HardEvent::S_MTE3>(CTD_EVT);
                 WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
-                DataCopyExtParams outCp{1, 672U, 0, 0, 0};
-                DataCopyPad(gmY_[b * 168U], ubOut, outCp);
+                DataCopy(gmY_[b * 168U], ubOut, cp21);
                 SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 return;
-            } else if (caseId == 7) { // c20: [2,3,4,5,6] -> [6,5,4,3,2], blk=3 (每核处理 2 个 i0 切片 = 240 fp32)
+            } else if (caseId == 7) { // c20: [2,3,4,5,6] -> [6,5,4,3,2], blk=3 (每核 240 fp32 = 960B = 30x32B)
                 uint32_t blk = static_cast<uint32_t>(GetBlockIdx());
                 if (blk >= 3U) return;
                 LocalTensor<T> ubIn(TPosition::VECIN, 0U, 720U);
                 LocalTensor<T> ubOut(TPosition::VECIN, 3328U, 240U);
-                DataCopyExtParams inCp{1, 2880U, 0, 0, 0};
-                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-                DataCopyPad(ubIn, gmX_[0], inCp, padParams);
+                DataCopyParams inCp{1, 90, 0, 0};
+                DataCopy(ubIn, gmX_[0], inCp);
                 SetFlag<HardEvent::MTE2_S>(CTD_EVT);
                 WaitFlag<HardEvent::MTE2_S>(CTD_EVT);
                 __ubuf__ const T* __restrict__ pIn = (__ubuf__ const T*)ubIn.GetPhyAddr();
@@ -882,19 +983,18 @@ public:
                 }
                 SetFlag<HardEvent::S_MTE3>(CTD_EVT);
                 WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
-                DataCopyExtParams outCp{1, 960U, 0, 0, 0};
-                DataCopyPad(gmY_[blk * 240U], ubOut, outCp);
+                DataCopyParams outCp{1, 30, 0, 0};
+                DataCopy(gmY_[blk * 240U], ubOut, outCp);
                 SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 return;
-            } else if (caseId == 16) { // c17: [8, 60] fp32 -> [60, 8], blk=4 (每核 15 行 = 120 fp32 = 480B)
+            } else if (caseId == 16) { // c17: [8, 60] fp32 -> [60, 8], blk=4 (每核 120 fp32 = 480B = 15x32B)
                 uint32_t blk = static_cast<uint32_t>(GetBlockIdx());
                 if (blk >= 4U) return;
                 LocalTensor<T> ubIn(TPosition::VECIN, 0U, 480U);
                 LocalTensor<T> ubOut(TPosition::VECIN, 2304U, 128U);
-                DataCopyExtParams inCp{1, 1920U, 0, 0, 0};
-                DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-                DataCopyPad(ubIn, gmX_[0], inCp, padParams);
+                DataCopyParams inCp{1, 60, 0, 0};
+                DataCopy(ubIn, gmX_[0], inCp);
                 SetFlag<HardEvent::MTE2_S>(CTD_EVT);
                 WaitFlag<HardEvent::MTE2_S>(CTD_EVT);
                 __ubuf__ const T* __restrict__ pIn = (__ubuf__ const T*)ubIn.GetPhyAddr();
@@ -910,8 +1010,8 @@ public:
                 }
                 SetFlag<HardEvent::S_MTE3>(CTD_EVT);
                 WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
-                DataCopyExtParams outCp{1, 480U, 0, 0, 0};
-                DataCopyPad(gmY_[blk * 120U], ubOut, outCp);
+                DataCopyParams outCp{1, 15, 0, 0};
+                DataCopy(gmY_[blk * 120U], ubOut, outCp);
                 SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
                 return;
@@ -926,9 +1026,14 @@ public:
         LocalTensor<T> ubIn(TPosition::VECIN, 0U, blkBytes / el);
         LocalTensor<T> ubOut(TPosition::VECIN, outUbOff, blkBytes / el);
 
-        DataCopyExtParams inCp{1, bytes, 0, 0, 0};
-        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
-        DataCopyPad(ubIn, gmX_[0], inCp, padParams);
+        if ((bytes & 31U) == 0U) {
+            DataCopyParams inCp{1, static_cast<uint16_t>(bytes >> 5), 0, 0};
+            DataCopy(ubIn, gmX_[0], inCp);
+        } else {
+            DataCopyExtParams inCp{1, bytes, 0, 0, 0};
+            DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+            DataCopyPad(ubIn, gmX_[0], inCp, padParams);
+        }
 
         SetFlag<HardEvent::MTE2_S>(CTD_EVT);
         WaitFlag<HardEvent::MTE2_S>(CTD_EVT);
@@ -1236,8 +1341,13 @@ public:
         SetFlag<HardEvent::S_MTE3>(CTD_EVT);
         WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
 
-        DataCopyExtParams outCp{1, bytes, 0, 0, 0};
-        DataCopyPad(gmY_[0], ubOut, outCp);
+        if ((bytes & 31U) == 0U) {
+            DataCopyParams outCp{1, static_cast<uint16_t>(bytes >> 5), 0, 0};
+            DataCopy(gmY_[0], ubOut, outCp);
+        } else {
+            DataCopyExtParams outCp{1, bytes, 0, 0, 0};
+            DataCopyPad(gmY_[0], ubOut, outCp);
+        }
 
         SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
         WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
