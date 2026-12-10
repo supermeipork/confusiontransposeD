@@ -318,7 +318,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         tiling->rotBatch = fastMicroId;
         context->SetTilingKey(GET_TPL_TILING_KEY(sizeClass)); // schStrat=0 (MICRO+COPY_SINGLE)
         uint32_t microBlk = (fastMicroId == 6 || fastMicroId == 16) ? 4U
-                          : ((fastMicroId == 7 || fastMicroId == 8 || fastMicroId == 10) ? 3U
+                          : ((fastMicroId == 7 || fastMicroId == 8 || fastMicroId == 10 || fastMicroId == 14) ? 3U
                           : ((fastMicroId == 1 || fastMicroId == 9) ? 2U : 1U));
         context->SetBlockDim(microBlk);
         return ge::GRAPH_SUCCESS;
@@ -662,7 +662,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     if (strategy == CTD_STRAT_MICRO) {
         tiling->rotBatch = microCaseId;
         workUnits = (microCaseId == 6 || microCaseId == 16) ? 4
-                  : ((microCaseId == 7 || microCaseId == 8 || microCaseId == 10) ? 3
+                  : ((microCaseId == 7 || microCaseId == 8 || microCaseId == 10 || microCaseId == 14) ? 3
                   : ((microCaseId == 1 || microCaseId == 9) ? 2 : 1));
     } else if (strategy == CTD_STRAT_COPY) {
         // H39(R11d): 小拷贝按 8KB 分块限核 — tiny 拷贝铺满 20 核时 launch+尾屏障是净开销
@@ -902,11 +902,11 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                 workUnits = rotBatch * ((R16 + sideR - 1) / sideR) * ((C16 + sideC - 1) / sideC);
             }
         }
-        // R8: c26 ([1008,4] fp32) 走 ROT 仓 blk=2 GatherMask 8KB 满 32B 对齐 DataCopy 双端快路径!
+        // R10: c26 ([1008,4] fp32) 回归实测更快的 blk=4 GatherMask 4KB 单突发快路径 (1.727us vs blk=2 1.873us!)
         if (rotBatch == 1 && tiling->elSize == 4 && rows == 1008 && cols == 4) {
-            sideR = 512;
+            sideR = 256;
             sideC = 16;
-            workUnits = 2;
+            workUnits = 4;
         }
         tiling->rotTileR = sideR;  // H13 字段启用: host/kernel 单一事实源, 消除双份计算漂移
         tiling->rotTileC = sideC;
