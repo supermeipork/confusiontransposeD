@@ -1808,6 +1808,20 @@ public:
             WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
             DataCopy(gmY[b * 168U], ubOut, cp21);
             return;
+        } else if constexpr (exactId >= 6 && exactId <= 9) {
+            // W9: 复用 RunFast 既有分支体, 但 caseId/totalNum 全为编译期常量 ⇒ 内联后 LLVM
+            //      常量折叠掉 caseId 分派链, 只保留本例控制流; kernel 入口仍零 tiling GM 读。
+            //      (避免逐例手抄分支体, 单例新增代码量最小)
+            if constexpr (exactId == 6) {
+                CtdMicro<T>::RunFast(x, y, 120ULL, 8U);   // c19 [2,3,4,5] p[1,0,3,2] 480B
+            } else if constexpr (exactId == 7) {
+                CtdMicro<T>::RunFast(x, y, 120ULL, 9U);   // c41 [8,3,5]  p[0,2,1]   480B
+            } else if constexpr (exactId == 8) {
+                CtdMicro<T>::RunFast(x, y, 105ULL, 10U);  // c11 [3,5,7]  p[0,2,1]   420B
+            } else {
+                CtdMicro<T>::RunFast(x, y, 120ULL, 11U);  // c43 [2,3,4,5] p[3,0,1,2] 480B
+            }
+            return;
         }
     }
 };

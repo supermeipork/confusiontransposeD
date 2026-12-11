@@ -39,6 +39,10 @@ static inline uint32_t CtdExactSlot(uint32_t microId)
         //      退回旧 RunFast 路径 —— 精确仓只保留 4 个净收益 slot
         case 4: return 3;   // c3:     实测 -0.053us (1.093/1.173 vs 1.187)
         case 6: return 5;   // c18:    blk=4
+        case 8: return 6;   // c19 [2,3,4,5] p[1,0,3,2] 480B
+        case 9: return 7;   // c41 [8,3,5]   p[0,2,1]   480B
+        case 10: return 8;  // c11 [3,5,7]   p[0,2,1]   420B
+        case 11: return 9;  // c43 [2,3,4,5] p[3,0,1,2] 480B
         default: return CTD_EXACT_NONE;
     }
 }
