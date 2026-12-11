@@ -30,13 +30,13 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
         if (strat == CTD_STRAT_MICRO) {
             uint32_t caseId = *(__gm__ const uint32_t*)(tp + 60);
             if constexpr (sizeClass == 0) {
-                NsConfusionTransposeD::CtdMicro<int8_t>::Run(x, y, totalNum, caseId, tp);
+                NsConfusionTransposeD::CtdMicro<int8_t>::RunFast(x, y, totalNum, caseId);
             } else if constexpr (sizeClass == 1) {
-                NsConfusionTransposeD::CtdMicro<int16_t>::Run(x, y, totalNum, caseId, tp);
+                NsConfusionTransposeD::CtdMicro<int16_t>::RunFast(x, y, totalNum, caseId);
             } else if constexpr (sizeClass == 2) {
-                NsConfusionTransposeD::CtdMicro<int32_t>::Run(x, y, totalNum, caseId, tp);
+                NsConfusionTransposeD::CtdMicro<int32_t>::RunFast(x, y, totalNum, caseId);
             } else if constexpr (sizeClass == 3) {
-                NsConfusionTransposeD::CtdMicro<int64_t>::Run(x, y, totalNum, caseId, tp);
+                NsConfusionTransposeD::CtdMicro<int64_t>::RunFast(x, y, totalNum, caseId);
             }
             return;
         }
@@ -85,6 +85,19 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     } else {
         // 3) 通用大拷贝 / NLAST 冷兜底仓 (与所有热核函数物理隔离)
         uint64_t strat = *(__gm__ const uint64_t*)(tp + 0);
+        if (strat == CTD_STRAT_MICRO) {
+            uint64_t totalNum = *(__gm__ const uint64_t*)(tp + 8);
+            if constexpr (sizeClass == 0) {
+                NsConfusionTransposeD::CtdMicro<int8_t>::RunGeneric(x, y, totalNum, tp);
+            } else if constexpr (sizeClass == 1) {
+                NsConfusionTransposeD::CtdMicro<int16_t>::RunGeneric(x, y, totalNum, tp);
+            } else if constexpr (sizeClass == 2) {
+                NsConfusionTransposeD::CtdMicro<int32_t>::RunGeneric(x, y, totalNum, tp);
+            } else if constexpr (sizeClass == 3) {
+                NsConfusionTransposeD::CtdMicro<int64_t>::RunGeneric(x, y, totalNum, tp);
+            }
+            return;
+        }
         ConfusionTransposeDTilingData tilingData;
         tilingData.strategy = strat;
         if (strat == CTD_STRAT_NLAST) {

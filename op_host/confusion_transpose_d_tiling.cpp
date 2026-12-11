@@ -248,7 +248,15 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         } else if (n == 3 && sizeClass == 2 && xShape.GetDim(0) == 8 && xShape.GetDim(1) == 15 &&
                    xShape.GetDim(2) == 4 && permLen == 3 &&
                    permData[0] == 1 && permData[1] == 2 && permData[2] == 0) {
-            fastMicroId = 16; // c17: [8,60] p=[1,0] fp32 (480 elems, blk=4)
+            // R13: c17 ([8,60] fp32 -> [60,8], blk=1) 直达 CtdRot 1-call TransDataTo5HD<float> + 1-burst DataCopy!
+            tiling->strategy = CTD_STRAT_ROT;
+            tiling->totalNum = 480ULL;
+            tiling->rotBatch = 1U;
+            tiling->rotRows = 8U;
+            tiling->rotCols = 60U;
+            context->SetTilingKey(GET_TPL_TILING_KEY(4U + sizeClass)); // schStrat=1 (ROT)
+            context->SetBlockDim(1U);
+            return ge::GRAPH_SUCCESS;
         } else if (n == 2 && sizeClass == 1 && xShape.GetDim(0) == 8 && xShape.GetDim(1) == 8 &&
                    permLen == 2 && permData[0] == 1 && permData[1] == 0) {
             fastMicroId = 18; // c45: [8,8] 2B SWAR
@@ -317,9 +325,8 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         tiling->totalNum = static_cast<uint64_t>(total);
         tiling->rotBatch = fastMicroId;
         context->SetTilingKey(GET_TPL_TILING_KEY(sizeClass)); // schStrat=0 (MICRO+COPY_SINGLE)
-        uint32_t microBlk = (fastMicroId == 6 || fastMicroId == 16) ? 4U
-                          : ((fastMicroId == 7 || fastMicroId == 8 || fastMicroId == 10 || fastMicroId == 14) ? 3U
-                          : ((fastMicroId == 1 || fastMicroId == 9) ? 2U : 1U));
+        uint32_t microBlk = (fastMicroId == 6) ? 4U
+                          : ((fastMicroId == 7) ? 3U : 1U);
         context->SetBlockDim(microBlk);
         return ge::GRAPH_SUCCESS;
     }
@@ -574,9 +581,6 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     } else if (m == 3 && tiling->elSize == 4 && info.baseShape[0] == 2 && info.baseShape[1] == 3 &&
                info.baseShape[2] == 8 && info.perm[0] == 1 && info.perm[1] == 0 && info.perm[2] == 2) {
         microCaseId = 15;
-    } else if (m == 2 && tiling->elSize == 4 && info.baseShape[0] == 8 && info.baseShape[1] == 60 &&
-               info.perm[0] == 1) {
-        microCaseId = 16;
     } else if (m == 2 && tiling->elSize == 2 && info.baseShape[0] == 8 && info.baseShape[1] == 8 &&
                info.perm[0] == 1) {
         microCaseId = 18;
@@ -661,9 +665,8 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     uint64_t workUnits = 1;
     if (strategy == CTD_STRAT_MICRO) {
         tiling->rotBatch = microCaseId;
-        workUnits = (microCaseId == 6 || microCaseId == 16) ? 4
-                  : ((microCaseId == 7 || microCaseId == 8 || microCaseId == 10 || microCaseId == 14) ? 3
-                  : ((microCaseId == 1 || microCaseId == 9) ? 2 : 1));
+        workUnits = (microCaseId == 6) ? 4
+                  : ((microCaseId == 7) ? 3 : 1);
     } else if (strategy == CTD_STRAT_COPY) {
         // H39(R11d): 小拷贝按 8KB 分块限核 — tiny 拷贝铺满 20 核时 launch+尾屏障是净开销
         int diagMode = kProbeModeNow;
@@ -815,16 +818,26 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                     boardDone = true;
                 }
 
-                // 2) 中小 2D 矩阵 (8KB..128KB): 128B L2 cacheline 双端对齐 + 控核消除 RMW!
-                //    c29 [128,128] fp32 -> 128x32 (blk=4, 16KB/core, 128B MTE2 + 1-burst 16KB MTE3)
-                //    c30 [256,128] fp16 -> 128x64 (blk=4, 16KB/core, 128B MTE2 + 256B MTE3, 低 STARS)
-                //    c49 [128,64]  u8   -> 128x64 (blk=1,  8KB/core, 双端 1-burst 8KB DMA + 零 RMW + 零多核开销!)
+                // 2) 中小 2D 矩阵 (8KB..128KB): R11 33-config msprof AutoTuner 实测全局冠军!
+                //    c29 [128,128] fp32 -> 64x32  (blk=8, 8KB/core, 128B MTE2 + 256B MTE3, 1.937us vs 128x32 2.043us!)
+                //    c30 [256,128] fp16 -> 64x64  (blk=8, 8KB/core, 128B MTE2 + 128B MTE3, 2.054us vs 128x64 2.147us!)
+                //    c49 [128,64]  u8   -> 128x64 (blk=1, 8KB/core, 双端 1-burst 8KB DMA, 1.740us 绝对第一!)
                 if (!boardDone && rotBatch == 1 && totalBytes >= 8192 && rows % rUnitB == 0 &&
                     (cols * tiling->elSize) % 32 == 0) {
                     if (tiling->elSize == 1 && rows == 128 && cols == 64 && (128 * 64 <= singleBudget)) {
                         sideR = 128;
                         sideC = 64;
                         workUnits = 1;
+                        boardDone = true;
+                    } else if (tiling->elSize == 4 && rows == 128 && cols == 128 && (64 * 32 * 4 <= singleBudget)) {
+                        sideR = 64;
+                        sideC = 32;
+                        workUnits = 8;
+                        boardDone = true;
+                    } else if (tiling->elSize == 2 && rows == 256 && cols == 128 && (64 * 64 * 2 <= singleBudget)) {
+                        sideR = 64;
+                        sideC = 64;
+                        workUnits = 8;
                         boardDone = true;
                     } else if (totalBytes >= 32768 && (rows * tiling->elSize) >= 128 && (rows * tiling->elSize) % 128 == 0 &&
                         (cols * tiling->elSize) >= 256) {
@@ -946,7 +959,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
 
     uint32_t schStrat = 2U;
     if (strategy == CTD_STRAT_MICRO) {
-        schStrat = 0U;
+        schStrat = (microCaseId > 0) ? 0U : 2U;
     } else if (strategy == CTD_STRAT_COPY) {
         uint64_t bytes = tiling->totalNum * tiling->elSize;
         schStrat = (cores == 1 && bytes <= ubSize / 2) ? 0U : 2U;
