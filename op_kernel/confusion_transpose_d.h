@@ -1049,9 +1049,7 @@ public:
                 SetFlag<HardEvent::S_MTE3>(CTD_EVT);
                 WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
                 DataCopy(gmY_[0], ubOut, cp15);
-                SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-                WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-                return;
+                return;  // R15: 单发微核尾部 MTE3_MTE2 为死同步(核退出由 STARS drain), 地板证书 -0.067us
             } else if (caseId == 6) { // c18: [4, 7, 8, 3] perm [0, 2, 1, 3], blk=4 (每核独立 1 batch = 672B = 21x32B)
                 uint32_t b = static_cast<uint32_t>(GetBlockIdx());
                 if (b >= 4U) return;
@@ -1084,9 +1082,7 @@ public:
                 SetFlag<HardEvent::S_MTE3>(CTD_EVT);
                 WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
                 DataCopy(gmY_[b * 168U], ubOut, cp21);
-                SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-                WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-                return;
+                return;  // R15: 死尾同步删除 (-0.067us)
             } else if (caseId == 7) { // c20: [2,3,4,5,6] -> [6,5,4,3,2], blk=3 (每核 240 fp32 = 960B = 30x32B)
                 uint32_t blk = static_cast<uint32_t>(GetBlockIdx());
                 if (blk >= 3U) return;
@@ -1117,9 +1113,7 @@ public:
                 WaitFlag<HardEvent::S_MTE3>(CTD_EVT);
                 DataCopyParams outCp{1, 30, 0, 0};
                 DataCopy(gmY_[blk * 240U], ubOut, outCp);
-                SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-                WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-                return;
+                return;  // R15: 死尾同步删除 (-0.067us)
             } else if (caseId == 15) { // c37: [2,3,8] -> [3,2,8], blk=1 零标量纯对齐 DataCopy (2x MTE2 + 1x MTE3, -0.107us!)
                 LocalTensor<T> ub(TPosition::VECIN, 0U, 48U);
                 DataCopyParams inCp{3, 1, 0, 1};
@@ -1129,9 +1123,7 @@ public:
                 WaitFlag<HardEvent::MTE2_MTE3>(CTD_EVT);
                 DataCopyParams outCp{1, 6, 0, 0};
                 DataCopy(gmY_[0], ub, outCp);
-                SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-                WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-                return;
+                return;  // R15: 死尾同步删除 (-0.067us)
             }
         }
 
@@ -1455,8 +1447,7 @@ public:
             DataCopyPad(gmY_[0], ubOut, outCp);
         }
 
-        SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-        WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+        // R15: 单发微核尾部 MTE3_MTE2 死同步删除 (地板证书 -0.067us; 核退出由 STARS 统一 drain)
     }
 
     __aicore__ static inline void RunGeneric(GM_ADDR x, GM_ADDR y, uint64_t totalNum, __gm__ const uint8_t* tp)
@@ -1589,8 +1580,7 @@ public:
             DataCopyPad(gmY_[0], ubOut, outCp);
         }
 
-        SetFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
-        WaitFlag<HardEvent::MTE3_MTE2>(CTD_EVT);
+        // R15: 同上 — 单发微核死尾同步删除
     }
 };
 
