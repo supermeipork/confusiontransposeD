@@ -835,9 +835,14 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                         workUnits = 8;
                         boardDone = true;
                     } else if (tiling->elSize == 2 && rows == 256 && cols == 128 && (64 * 64 * 2 <= singleBudget)) {
-                        sideR = 64;
+                        // R16(Axis B): blk=8 -> blk=4。实测冷 ICache 增量与并发核数强相关:
+                        //   blk=8 (c29/c30) cold_delta = +4.6/+5.2us; blk<=4 (c16/c26) 仅 +1.1/+1.2us
+                        //   (冷 aiv 4.99/5.76us vs warm 1.06/1.26us) —— 而 .text 大小与冷增无关
+                        //   (1268B 核 0.63us vs 4720B 核 0.58us)。128x64 单瓦片 16KB 退回到 blk=4。
+                        //   暖测对比: 128x64/wu4=2.2767us 优于 64x64/wu8=2.2933us (同轮 sweep)
+                        sideR = 128;
                         sideC = 64;
-                        workUnits = 8;
+                        workUnits = 4;
                         boardDone = true;
                     } else if (totalBytes >= 32768 && (rows * tiling->elSize) >= 128 && (rows * tiling->elSize) % 128 == 0 &&
                         (cols * tiling->elSize) >= 256) {
