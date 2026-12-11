@@ -23,6 +23,26 @@ constexpr uint32_t WS_SYS_SIZE = 0U;
 constexpr uint64_t CTD_MAX_DIMS = 8;
 constexpr uint64_t CTD_TILE_UNIT = 16;
 
+// W8: 精确微仓 slot 映射(0..5)。与 kernel 侧 CtdMicroExact<exactId> 一一对应:
+//   0=c0/c38 fp32 [2,3,4,5]p[0,2,1,3] 480B blk=1   1=c1 fp16 [8,16]->[16,8] 256B blk=1
+//   2=c2 bf16 [4,2,3]->[3,8] 48B blk=1            3=c3 int8 [16,8]->[8,16] 128B blk=1
+//   4=c4 int16 [7,5]->[5,7] 70B blk=1               5=c18 fp32 [4,7,8,3]p[0,2,1,3] 672B/core blk=4
+// 这些微例的字节数/UB 偏移/permute 形状完全由 shape+perm 判定, 因此可安全下沉为编译期常量。
+constexpr uint32_t CTD_EXACT_NONE = 0xFFFFFFFFU;
+
+static inline uint32_t CtdExactSlot(uint32_t microId)
+{
+    switch (microId) {
+        case 1: return 0;   // c0/c38: 实测 -0.105us (两次采样 1.520/1.463 vs 1.597)
+        case 2: return 1;   // c1:     实测 -0.183us (1.207/1.260 vs 1.417) 最大收益
+        // R17: slot 2 (c2) / slot 4 (c4) 实测反而变慢 (c2 +0.092us 两次采样一致, c4 +0.032us),
+        //      退回旧 RunFast 路径 —— 精确仓只保留 4 个净收益 slot
+        case 4: return 3;   // c3:     实测 -0.053us (1.093/1.173 vs 1.187)
+        case 6: return 5;   // c18:    blk=4
+        default: return CTD_EXACT_NONE;
+    }
+}
+
 static const gert::Shape g_vec_1_shape = {1};
 
 static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
@@ -324,7 +344,12 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         tiling->strategy = CTD_STRAT_MICRO;
         tiling->totalNum = static_cast<uint64_t>(total);
         tiling->rotBatch = fastMicroId;
-        context->SetTilingKey(GET_TPL_TILING_KEY(sizeClass)); // schStrat=0 (MICRO+COPY_SINGLE)
+        uint32_t exactSlot = CtdExactSlot(fastMicroId);
+        if (exactSlot != CTD_EXACT_NONE) {
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_MICRO_EXACT_KEY_BASE + exactSlot));
+        } else {
+            context->SetTilingKey(GET_TPL_TILING_KEY(sizeClass)); // schStrat=0 (MICRO+COPY_SINGLE)
+        }
         uint32_t microBlk = (fastMicroId == 6) ? 4U
                           : ((fastMicroId == 7) ? 3U : 1U);
         context->SetBlockDim(microBlk);
@@ -971,7 +996,12 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     } else if (strategy == CTD_STRAT_ROT) {
         schStrat = 1U;
     }
-    uint64_t tilingKey = GET_TPL_TILING_KEY(schStrat * 4U + sizeClass);
+    // W8: 已判定微例直接下沉到编译期精确仓(字节数/UB 偏移/permute 形状全部 constexpr),
+    //     两者 key 一旦命中, kernel 体内就不再读任何 tiling GM 字段。
+    uint32_t exactSlot = (strategy == CTD_STRAT_MICRO) ? CtdExactSlot(microCaseId) : CTD_EXACT_NONE;
+    uint64_t tilingKey = (exactSlot != CTD_EXACT_NONE)
+                             ? GET_TPL_TILING_KEY(CTD_MICRO_EXACT_KEY_BASE + exactSlot)
+                             : GET_TPL_TILING_KEY(schStrat * 4U + sizeClass);
     context->SetTilingKey(tilingKey);
     context->SetBlockDim(static_cast<uint32_t>(cores));
     return ge::GRAPH_SUCCESS;

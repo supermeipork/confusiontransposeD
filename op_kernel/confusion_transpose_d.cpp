@@ -19,11 +19,23 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     (void)workspace;
 
-    constexpr uint32_t schStrat = schMode >> 2;
+    constexpr uint32_t schStrat = (schMode >= CTD_MICRO_EXACT_KEY_BASE) ? 0U : (schMode >> 2);
     constexpr uint32_t sizeClass = schMode & 3U;
     __gm__ const uint8_t* tp = (__gm__ const uint8_t*)tiling;
 
-    if constexpr (schStrat == 0) {
+    if constexpr (schMode >= CTD_MICRO_EXACT_KEY_BASE) {
+        // W8: 编译期精确微仓 —— 内核体内零 tiling GM 读, 第一条数据指令就是 MTE2 DataCopy。
+        constexpr uint32_t exactId = schMode - CTD_MICRO_EXACT_KEY_BASE;
+        (void)tp;
+        if constexpr (exactId == 0 || exactId == 5) {
+            NsConfusionTransposeD::CtdMicroExact<int32_t, exactId>::Run(x, y);
+        } else if constexpr (exactId == 3) {
+            NsConfusionTransposeD::CtdMicroExact<int8_t, exactId>::Run(x, y);
+        } else {
+            NsConfusionTransposeD::CtdMicroExact<int16_t, exactId>::Run(x, y);
+        }
+        return;
+    } else if constexpr (schStrat == 0) {
         // 1) 微测点 + 单核小恒等拷贝零栈直通仓 (零 TPipe, 零 264B 结构体, 1.5~3.5 KiB .text)
         uint64_t strat = *(__gm__ const uint64_t*)(tp + 0);
         uint64_t totalNum = *(__gm__ const uint64_t*)(tp + 8);
