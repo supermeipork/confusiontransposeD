@@ -43,6 +43,9 @@ static inline uint32_t CtdExactSlot(uint32_t microId)
         case 9: return 7;   // c41 [8,3,5]   p[0,2,1]   480B
         case 10: return 8;  // c11 [3,5,7]   p[0,2,1]   420B
         case 11: return 9;  // c43 [2,3,4,5] p[3,0,1,2] 480B
+        // 100R-1: 复用已停用的 slot 2/4，零新增 key 覆盖 c36/c39/c44。
+        case 14: return 2;  // c36 [3,4,5] p[0,2,1] fp32
+        case 21: return 4;  // c39/c44 [4,6] p[1,0] fp32
         default: return CTD_EXACT_NONE;
     }
 }

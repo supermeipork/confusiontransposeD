@@ -1601,7 +1601,15 @@ public:
         gmX.SetGlobalBuffer((__gm__ T*)x);
         gmY.SetGlobalBuffer((__gm__ T*)y);
 
-        if constexpr (exactId == 0) {
+        if constexpr (exactId == 2) {
+            // 100R-1: reused idle slot — c36 [3,4,5] p[0,2,1], 60 fp32.
+            CtdMicro<T>::RunFast(x, y, 60ULL, 14U);
+            return;
+        } else if constexpr (exactId == 4) {
+            // 100R-1: reused idle slot — c39/c44 [4,6] -> [6,4], 24 fp32.
+            CtdMicro<T>::RunFast(x, y, 24ULL, 21U);
+            return;
+        } else if constexpr (exactId == 0) {
             // c0/c38: fp32 [2,3,4,5] p=[0,2,1,3] -> [2,4,3,5], 120 elem = 480B = 15x32B, blk=1
             LocalTensor<T> ubIn(TPosition::VECIN, 0U, 128U);
             LocalTensor<T> ubOut(TPosition::VECIN, 768U, 128U);

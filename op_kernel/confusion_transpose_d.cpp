@@ -27,7 +27,8 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
         // W8: 编译期精确微仓 —— 内核体内零 tiling GM 读, 第一条数据指令就是 MTE2 DataCopy。
         constexpr uint32_t exactId = schMode - CTD_MICRO_EXACT_KEY_BASE;
         (void)tp;
-        if constexpr (exactId == 0 || exactId == 5 || (exactId >= 6 && exactId <= 9)) {
+        if constexpr (exactId == 0 || exactId == 2 || exactId == 4 || exactId == 5 ||
+                      (exactId >= 6 && exactId <= 9)) {
             NsConfusionTransposeD::CtdMicroExact<int32_t, exactId>::Run(x, y);
         } else if constexpr (exactId == 3) {
             NsConfusionTransposeD::CtdMicroExact<int8_t, exactId>::Run(x, y);
