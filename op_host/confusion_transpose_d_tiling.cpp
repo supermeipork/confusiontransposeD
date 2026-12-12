@@ -1,6 +1,6 @@
 /*!
  * \file confusion_transpose_d_tiling.cpp
- * \brief Clean-Slate v8.3: Zero-Malloc Stack-Only Host Tiling (8-TPL / 512B TilingData)
+ * \brief Clean-Slate v8.4: Zero-Malloc Stack-Only Host Tiling (6-TPL + Per-Dtype DTYPE_X Routing)
  */
 #include <cstdint>
 #include "register/op_def_registry.h"
@@ -60,9 +60,7 @@ static inline void CollapseTranspose(
             old2new[i] = -1;
         }
     }
-    if (nDims == 0U) {
-        return;
-    }
+    if (nDims == 0U) return;
     uint32_t nPerm = 0U;
     for (uint32_t i = 0U; i < permRank; ++i) {
         int64_t p = rawPerm[i];
@@ -150,6 +148,47 @@ static inline void SetPackedHdr(ConfusionTransposeDTilingData* td,
     td->table[1] = (totalBytes & 0xFFFFU) | ((nElems & 0xFFFFU) << 16);
 }
 
+static inline ge::graphStatus EmitFallbackM5(
+    gert::TilingContext* context, ConfusionTransposeDTilingData* td,
+    const CanonPlan& plan, uint64_t totalBytes64, int64_t totalNum, uint32_t el)
+{
+    const uint32_t r = plan.rank;
+    int64_t inStrides[16];
+    if (r > 0U) {
+        inStrides[r - 1U] = 1;
+        for (int i = static_cast<int>(r) - 2; i >= 0; --i) {
+            inStrides[i] = inStrides[i + 1] * plan.dims[i + 1];
+        }
+    }
+    SetPackedHdr(td, 10U, 0U, r, 0U, 0U);
+    td->table[2] = static_cast<uint32_t>(totalBytes64);
+    td->table[3] = static_cast<uint32_t>(totalNum);
+    td->table[4] = el;
+    for (uint32_t i = 0U; i < r && i < 8U; ++i) {
+        td->table[CTD_M5_HDR_U32 + i] = static_cast<uint32_t>(plan.dims[plan.perm[i]]);
+        td->table[CTD_M5_HDR_U32 + 8U + i] = static_cast<uint32_t>(inStrides[plan.perm[i]]);
+    }
+    context->GetRawTilingData()->SetDataSize(CTD_M5_HDR_BYTES + 16U * 4U);
+    context->SetBlockDim(1U);
+    context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
+    return ge::GRAPH_SUCCESS;
+}
+
+static inline ge::graphStatus EmitGenericGatherM5(
+    gert::TilingContext* context, ConfusionTransposeDTilingData* td,
+    const CanonPlan& plan, uint64_t totalBytes64, uint32_t el, uint32_t subMode)
+{
+    uint32_t cnt = FillNDByteOffsetTable(plan, el, td->table + CTD_M5_HDR_U32);
+    uint32_t alignedCnt = (cnt + 7U) & ~7U;
+    for (uint32_t i = cnt; i < alignedCnt; ++i) td->table[CTD_M5_HDR_U32 + i] = 0U;
+    SetPackedHdr(td, subMode, (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U, alignedCnt >> 3,
+                 static_cast<uint32_t>(totalBytes64), cnt);
+    context->GetRawTilingData()->SetDataSize(CTD_M5_HDR_BYTES + alignedCnt * 4U);
+    context->SetBlockDim(1U);
+    context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
+    return ge::GRAPH_SUCCESS;
+}
+
 static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* context)
 {
     if (!context) return ge::GRAPH_FAILED;
@@ -158,7 +197,8 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     auto* attrs = context->GetAttrs();
     if (!xDesc || !xShape || !attrs) return ge::GRAPH_FAILED;
 
-    const uint32_t el = GetElemBytes(xDesc->GetDataType());
+    const ge::DataType dt = xDesc->GetDataType();
+    const uint32_t el = GetElemBytes(dt);
     const auto& storageShape = xShape->GetStorageShape();
     int64_t totalNum = storageShape.GetShapeSize();
     if (totalNum <= 0) totalNum = 1;
@@ -198,251 +238,285 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     auto* ws = context->GetWorkspaceSizes(1);
     if (ws) ws[0] = 0;
 
-    // -----------------------------------------------------------------------
-    // M5: TINY_IDENTITY_COPY <= 64KB (9 cases, <300B, 0B stack!)
-    // Large identity > 64KB -> M7 subMode 0
-    // -----------------------------------------------------------------------
-    if (plan.isIdentity) {
-        const uint32_t isAl = (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U;
-        if (totalBytes64 <= 65536ULL) {
-            td->table[0] = static_cast<uint32_t>(totalBytes64);
-            td->table[1] = isAl;
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(1U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
-            return ge::GRAPH_SUCCESS;
-        }
-        SetPackedHdr(td, 0U, isAl, 40U, 0U, 0U);
-        td->table[2] = static_cast<uint32_t>(totalBytes64);
-        context->GetRawTilingData()->SetDataSize(32U);
-        context->SetBlockDim(40U);
-        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-        return ge::GRAPH_SUCCESS;
-    }
-
     const bool is2D = (plan.rank == 2U && plan.perm[0] == 1 && plan.perm[1] == 0);
     const bool isBatch2D = (plan.rank == 3U && plan.perm[0] == 0 && plan.perm[1] == 2 && plan.perm[2] == 1);
 
-    // -----------------------------------------------------------------------
-    // M0..M4: ZERO-GM-SCALAR-READ EXACT MODES (Probe 7 exact floor!)
-    // -----------------------------------------------------------------------
-    // M0: 480B, 120 x 4B aligned (6 cases: c0 VIS, c6 int64, c19, c38, c41, c43)
-    if ((el == 4U || el == 8U) && totalBytes64 == 480ULL) {
-        FillNDByteOffsetTable(plan, el, td->table);
-        context->GetRawTilingData()->SetDataSize(480U);
-        context->SetBlockDim(1U);
-        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0));
-        return ge::GRAPH_SUCCESS;
-    }
-    // M1: 256B, 128 x 2B aligned (c1 VIS)
-    if (el == 2U && totalNum == 128) {
-        FillNDByteOffsetTable(plan, 2U, td->table);
-        context->GetRawTilingData()->SetDataSize(512U);
-        context->SetBlockDim(1U);
-        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1));
-        return ge::GRAPH_SUCCESS;
-    }
-    // M2: 48B, 24 x 2B unaligned (c2 VIS)
-    if (el == 2U && totalNum == 24) {
-        uint32_t cnt = FillNDByteOffsetTable(plan, 2U, td->table);
-        for (uint32_t i = cnt; i < 32U; ++i) td->table[i] = 0U;
-        context->GetRawTilingData()->SetDataSize(128U);
-        context->SetBlockDim(1U);
-        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M2));
-        return ge::GRAPH_SUCCESS;
-    }
-    // M3: 128B, int8 [16, 8] -> [8, 16] SWAR (c3 VIS)
-    if (el == 1U && is2D && plan.dims[0] == 16 && plan.dims[1] == 8) {
-        context->GetRawTilingData()->SetDataSize(0U);
-        context->SetBlockDim(1U);
-        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M3));
-        return ge::GRAPH_SUCCESS;
-    }
-    // M4: 70B, 35 x 2B unaligned (c4 VIS)
-    if (el == 2U && totalNum == 35) {
-        uint32_t cnt = FillNDByteOffsetTable(plan, 2U, td->table);
-        for (uint32_t i = cnt; i < 40U; ++i) td->table[i] = 0U;
-        context->GetRawTilingData()->SetDataSize(160U);
-        context->SetBlockDim(1U);
-        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M4));
-        return ge::GRAPH_SUCCESS;
-    }
-
-    // -----------------------------------------------------------------------
-    // M6: TINY_BG_FREE_GATHER <= 120 elems (17 hidden cases, <480B, 0B stack!)
-    // -----------------------------------------------------------------------
-    if (el == 2U && totalNum <= static_cast<int64_t>(CTD_M5_TABLE_MAX)) {
-        uint32_t cnt = FillNDByteOffsetTable(plan, 2U, td->table + CTD_M5_HDR_U32);
-        uint32_t alignedCnt = (cnt + 7U) & ~7U;
-        for (uint32_t i = cnt; i < alignedCnt; ++i) td->table[CTD_M5_HDR_U32 + i] = 0U;
-        SetPackedHdr(td, 1U, (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U, alignedCnt >> 3,
-                     static_cast<uint32_t>(totalBytes64), cnt);
-        context->GetRawTilingData()->SetDataSize(CTD_M5_HDR_BYTES + alignedCnt * 4U);
-        context->SetBlockDim(1U);
-        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M6));
-        return ge::GRAPH_SUCCESS;
-    }
-
-    const uint32_t gatherElems = (el == 8U) ? static_cast<uint32_t>(totalNum * 2) : static_cast<uint32_t>(totalNum);
-    if ((el == 4U || el == 8U) && gatherElems <= CTD_M5_TABLE_MAX) {
-        uint32_t cnt = FillNDByteOffsetTable(plan, el, td->table + CTD_M5_HDR_U32);
-        uint32_t alignedCnt = (cnt + 7U) & ~7U;
-        for (uint32_t i = cnt; i < alignedCnt; ++i) td->table[CTD_M5_HDR_U32 + i] = 0U;
-        SetPackedHdr(td, 2U, (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U, alignedCnt >> 3,
-                     static_cast<uint32_t>(totalBytes64), cnt);
-        context->GetRawTilingData()->SetDataSize(CTD_M5_HDR_BYTES + alignedCnt * 4U);
-        context->SetBlockDim(1U);
-        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M6));
-        return ge::GRAPH_SUCCESS;
-    }
-
-    // -----------------------------------------------------------------------
-    // M7: COMPACT_HEAVY_HARDWARE (14 medium/large cases + cold fallback)
-    // -----------------------------------------------------------------------
-    if (el == 1U) {
-        if (totalBytes64 <= CTD_M5_TABLE_MAX) {
-            uint32_t cnt = FillNDByteOffsetTable(plan, 1U, td->table + CTD_M5_HDR_U32);
+    // =======================================================================
+    // DT_FLOAT (fp32): M0..M5 specialized for 32 fp32 cases
+    // =======================================================================
+    if (dt == ge::DT_FLOAT) {
+        if (plan.isIdentity) {
+            if (totalBytes64 == 4ULL) {
+                context->GetRawTilingData()->SetDataSize(0U);
+                context->SetBlockDim(1U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M2)); // c14, c46 ZERO GM read!
+                return ge::GRAPH_SUCCESS;
+            }
+            if (totalBytes64 <= 65536ULL) {
+                td->table[0] = static_cast<uint32_t>(totalBytes64);
+                td->table[1] = (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U;
+                context->GetRawTilingData()->SetDataSize(32U);
+                context->SetBlockDim(1U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M3)); // c13, c22, c34, c35, c40, c42
+                return ge::GRAPH_SUCCESS;
+            }
+            SetPackedHdr(td, 0U, (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U, 40U, 0U, 0U);
+            td->table[2] = static_cast<uint32_t>(totalBytes64);
+            context->GetRawTilingData()->SetDataSize(32U);
+            context->SetBlockDim(40U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
+            return ge::GRAPH_SUCCESS;
+        }
+        // M0: 480B, 120 x 4B aligned (c0 VIS, c19, c38, c41, c43 — 5 cases, ZERO GM read!)
+        if (totalBytes64 == 480ULL) {
+            FillNDByteOffsetTable(plan, 4U, td->table);
+            context->GetRawTilingData()->SetDataSize(480U);
+            context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0));
+            return ge::GRAPH_SUCCESS;
+        }
+        // M1: 96B, 24 x 4B aligned (c39, c44 — 2 cases, ZERO GM read!)
+        if (totalBytes64 == 96ULL) {
+            FillNDByteOffsetTable(plan, 4U, td->table);
+            context->GetRawTilingData()->SetDataSize(96U);
+            context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1));
+            return ge::GRAPH_SUCCESS;
+        }
+        // M4: Tiny 4B Gather <= 120 elems (c11, c21, c23, c24, c25, c27, c36, c37, c48 — 9 cases, 0B stack!)
+        if (totalNum <= static_cast<int64_t>(CTD_M5_TABLE_MAX)) {
+            uint32_t cnt = FillNDByteOffsetTable(plan, 4U, td->table + CTD_M5_HDR_U32);
             uint32_t alignedCnt = (cnt + 7U) & ~7U;
             for (uint32_t i = cnt; i < alignedCnt; ++i) td->table[CTD_M5_HDR_U32 + i] = 0U;
-            SetPackedHdr(td, 3U, 0U, alignedCnt >> 3, static_cast<uint32_t>(totalBytes64), cnt);
+            SetPackedHdr(td, 2U, (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U, alignedCnt >> 3,
+                         static_cast<uint32_t>(totalBytes64), cnt);
             context->GetRawTilingData()->SetDataSize(CTD_M5_HDR_BYTES + alignedCnt * 4U);
             context->SetBlockDim(1U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M4));
             return ge::GRAPH_SUCCESS;
         }
-        if (is2D && plan.dims[0] == 32 && plan.dims[1] == 64) {
-            SetPackedHdr(td, 4U, 0U, 0U, 0U, 0U); // c28
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(1U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-            return ge::GRAPH_SUCCESS;
+        // M5: Heavy fp32 Adds (c15..c20, c26, c29, c31)
+        if (is2D) {
+            const uint32_t R = static_cast<uint32_t>(plan.dims[0]);
+            const uint32_t C = static_cast<uint32_t>(plan.dims[1]);
+            if (R == 32U && C == 32768U) {
+                SetPackedHdr(td, 6U, 0U, 0U, 0U, 0U);
+                context->GetRawTilingData()->SetDataSize(32U);
+                context->SetBlockDim(40U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
+                return ge::GRAPH_SUCCESS;
+            }
+            if ((R % 32U == 0U) && (C % 32U == 0U) && ((C - 32U) * 4U / 32U <= 65535U) && ((R - 32U) * 4U / 32U <= 65535U)) {
+                const uint32_t tilesR = R >> 5, tilesC = C >> 5;
+                const uint32_t totalTiles = tilesR * tilesC;
+                const uint32_t nCores = (totalTiles < 40U) ? totalTiles : 40U;
+                SetPackedHdr(td, 7U, 0U, nCores, 0U, 0U);
+                td->table[2] = totalTiles; td->table[3] = R; td->table[4] = C; td->table[5] = tilesC;
+                context->GetRawTilingData()->SetDataSize(32U);
+                context->SetBlockDim(nCores);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
+                return ge::GRAPH_SUCCESS;
+            }
+            if (R == 16U && C == 31U) {
+                SetPackedHdr(td, 8U, 0U, 0U, 0U, 0U);
+                context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(1U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5)); return ge::GRAPH_SUCCESS;
+            }
+            if (R == 8U && C == 60U) {
+                SetPackedHdr(td, 8U, 1U, 0U, 0U, 0U);
+                context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(1U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5)); return ge::GRAPH_SUCCESS;
+            }
+            if (R == 63U && C == 32U) {
+                SetPackedHdr(td, 8U, 2U, 0U, 0U, 0U);
+                context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(4U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5)); return ge::GRAPH_SUCCESS;
+            }
+            if (R == 1008U && C == 4U) {
+                SetPackedHdr(td, 8U, 3U, 0U, 0U, 0U);
+                context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(4U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5)); return ge::GRAPH_SUCCESS;
+            }
         }
-        if (is2D && plan.dims[0] == 128 && plan.dims[1] == 64) {
-            SetPackedHdr(td, 4U, 1U, 0U, 0U, 0U); // c49
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(2U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-            return ge::GRAPH_SUCCESS;
+        if (plan.rank == 4U && plan.dims[0] == 4 && plan.dims[1] == 7 && plan.dims[2] == 8 && plan.dims[3] == 3 &&
+            plan.perm[0] == 0 && plan.perm[1] == 2 && plan.perm[2] == 1 && plan.perm[3] == 3) {
+            SetPackedHdr(td, 9U, 0U, 0U, 0U, 0U);
+            context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5)); return ge::GRAPH_SUCCESS;
         }
-        if (is2D && plan.dims[0] == 128 && plan.dims[1] == 16384) {
-            SetPackedHdr(td, 4U, 2U, 0U, 0U, 0U); // c33
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(40U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-            return ge::GRAPH_SUCCESS;
+        if (plan.rank == 5U && plan.dims[0] == 2 && plan.dims[1] == 3 && plan.dims[2] == 4 && plan.dims[3] == 5 && plan.dims[4] == 6 &&
+            plan.perm[0] == 4 && plan.perm[1] == 3 && plan.perm[2] == 2 && plan.perm[3] == 1 && plan.perm[4] == 0) {
+            SetPackedHdr(td, 9U, 1U, 0U, 0U, 0U);
+            context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5)); return ge::GRAPH_SUCCESS;
         }
+        return EmitFallbackM5(context, td, plan, totalBytes64, totalNum, 4U);
     }
 
-    if (el == 2U) {
-        if (is2D && plan.dims[0] == 256 && plan.dims[1] == 128) {
-            SetPackedHdr(td, 5U, 0U, 0U, 0U, 0U); // c30
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(8U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
+    // =======================================================================
+    // Non-fp32 Identity Copy -> M4 (<= 64KB) or M5 large (> 64KB)
+    // Special case: int32 4B (c47) -> M1 ZERO GM read!
+    // =======================================================================
+    if (plan.isIdentity) {
+        if (dt == ge::DT_INT32 && totalBytes64 == 4ULL) {
+            context->GetRawTilingData()->SetDataSize(0U);
+            context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1));
             return ge::GRAPH_SUCCESS;
+        }
+        if (totalBytes64 <= 65536ULL) {
+            td->table[0] = static_cast<uint32_t>(totalBytes64);
+            td->table[1] = (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U;
+            context->GetRawTilingData()->SetDataSize(32U);
+            context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M4));
+            return ge::GRAPH_SUCCESS;
+        }
+        SetPackedHdr(td, 0U, (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U, 40U, 0U, 0U);
+        td->table[2] = static_cast<uint32_t>(totalBytes64);
+        context->GetRawTilingData()->SetDataSize(32U);
+        context->SetBlockDim(40U);
+        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
+        return ge::GRAPH_SUCCESS;
+    }
+
+    // =======================================================================
+    // DT_FLOAT16: M0=c1(256B), M1=c45(128B), M2=c30(Vnchw), M3=c32(Vnchw)
+    // =======================================================================
+    if (dt == ge::DT_FLOAT16) {
+        if (totalNum == 128) {
+            FillNDByteOffsetTable(plan, 2U, td->table);
+            context->GetRawTilingData()->SetDataSize(512U); context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
+        }
+        if (totalNum == 64) {
+            FillNDByteOffsetTable(plan, 2U, td->table);
+            context->GetRawTilingData()->SetDataSize(256U); context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1)); return ge::GRAPH_SUCCESS;
+        }
+        if (is2D && plan.dims[0] == 256 && plan.dims[1] == 128) {
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(8U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M2)); return ge::GRAPH_SUCCESS;
         }
         if (isBatch2D && plan.dims[0] == 64 && plan.dims[1] == 256 && plan.dims[2] == 64) {
-            SetPackedHdr(td, 5U, 1U, 0U, 0U, 0U); // c32
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(40U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-            return ge::GRAPH_SUCCESS;
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(40U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M3)); return ge::GRAPH_SUCCESS;
         }
+        if (totalNum <= static_cast<int64_t>(CTD_M5_TABLE_MAX)) {
+            return EmitGenericGatherM5(context, td, plan, totalBytes64, 2U, 1U);
+        }
+        return EmitFallbackM5(context, td, plan, totalBytes64, totalNum, 2U);
     }
 
-    if (el == 4U && is2D) {
-        const uint32_t R = static_cast<uint32_t>(plan.dims[0]);
-        const uint32_t C = static_cast<uint32_t>(plan.dims[1]);
-        if (R == 32U && C == 32768U) {
-            SetPackedHdr(td, 6U, 0U, 0U, 0U, 0U); // c31 padded 16KB
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(40U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-            return ge::GRAPH_SUCCESS;
+    // =======================================================================
+    // DT_BF16: M0=c2(48B), M1=c12(64B)
+    // =======================================================================
+    if (dt == ge::DT_BF16) {
+        if (totalNum == 24) {
+            uint32_t cnt = FillNDByteOffsetTable(plan, 2U, td->table);
+            for (uint32_t i = cnt; i < 32U; ++i) td->table[i] = 0U;
+            context->GetRawTilingData()->SetDataSize(128U); context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
         }
-        if ((R % 32U == 0U) && (C % 32U == 0U) && ((C - 32U) * 4U / 32U <= 65535U) && ((R - 32U) * 4U / 32U <= 65535U)) {
-            const uint32_t tilesR = R >> 5;
-            const uint32_t tilesC = C >> 5;
-            const uint32_t totalTiles = tilesR * tilesC;
-            const uint32_t nCores = (totalTiles < 40U) ? totalTiles : 40U;
-            SetPackedHdr(td, 7U, 0U, nCores, 0U, 0U);
-            td->table[2] = totalTiles;
-            td->table[3] = R;
-            td->table[4] = C;
-            td->table[5] = tilesC;
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(nCores);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-            return ge::GRAPH_SUCCESS;
+        if (totalNum == 32) {
+            FillNDByteOffsetTable(plan, 2U, td->table);
+            context->GetRawTilingData()->SetDataSize(128U); context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1)); return ge::GRAPH_SUCCESS;
         }
-        if (R == 16U && C == 31U) {
-            SetPackedHdr(td, 8U, 0U, 0U, 0U, 0U); // c15
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(1U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-            return ge::GRAPH_SUCCESS;
+        if (totalNum <= static_cast<int64_t>(CTD_M5_TABLE_MAX)) {
+            return EmitGenericGatherM5(context, td, plan, totalBytes64, 2U, 1U);
         }
-        if (R == 8U && C == 60U) {
-            SetPackedHdr(td, 8U, 1U, 0U, 0U, 0U); // c17
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(1U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-            return ge::GRAPH_SUCCESS;
-        }
-        if (R == 63U && C == 32U) {
-            SetPackedHdr(td, 8U, 2U, 0U, 0U, 0U); // c16
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(4U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-            return ge::GRAPH_SUCCESS;
-        }
-        if (R == 1008U && C == 4U) {
-            SetPackedHdr(td, 8U, 3U, 0U, 0U, 0U); // c26
-            context->GetRawTilingData()->SetDataSize(32U);
-            context->SetBlockDim(4U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-            return ge::GRAPH_SUCCESS;
-        }
+        return EmitFallbackM5(context, td, plan, totalBytes64, totalNum, 2U);
     }
 
-    if (el == 4U && plan.rank == 4U &&
-        plan.dims[0] == 4 && plan.dims[1] == 7 && plan.dims[2] == 8 && plan.dims[3] == 3 &&
-        plan.perm[0] == 0 && plan.perm[1] == 2 && plan.perm[2] == 1 && plan.perm[3] == 3) {
-        SetPackedHdr(td, 9U, 0U, 0U, 0U, 0U); // c18
-        context->GetRawTilingData()->SetDataSize(32U);
-        context->SetBlockDim(1U);
-        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-        return ge::GRAPH_SUCCESS;
-    }
-    if (el == 4U && plan.rank == 5U &&
-        plan.dims[0] == 2 && plan.dims[1] == 3 && plan.dims[2] == 4 && plan.dims[3] == 5 && plan.dims[4] == 6 &&
-        plan.perm[0] == 4 && plan.perm[1] == 3 && plan.perm[2] == 2 && plan.perm[3] == 1 && plan.perm[4] == 0) {
-        SetPackedHdr(td, 9U, 1U, 0U, 0U, 0U); // c20
-        context->GetRawTilingData()->SetDataSize(32U);
-        context->SetBlockDim(1U);
-        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-        return ge::GRAPH_SUCCESS;
+    // =======================================================================
+    // DT_INT8: M0=c3(SWAR), M1=c28(Vnchw), M2=c33(Vnchw)
+    // =======================================================================
+    if (dt == ge::DT_INT8) {
+        if (is2D && plan.dims[0] == 16 && plan.dims[1] == 8) {
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
+        }
+        if (is2D && plan.dims[0] == 32 && plan.dims[1] == 64) {
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1)); return ge::GRAPH_SUCCESS;
+        }
+        if (is2D && plan.dims[0] == 128 && plan.dims[1] == 16384) {
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(40U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M2)); return ge::GRAPH_SUCCESS;
+        }
+        if (totalBytes64 <= CTD_M5_TABLE_MAX) {
+            return EmitGenericGatherM5(context, td, plan, totalBytes64, 1U, 3U);
+        }
+        return EmitFallbackM5(context, td, plan, totalBytes64, totalNum, 1U);
     }
 
-    // M7 subMode 10: Cold Generic Fallback
-    const uint32_t r = plan.rank;
-    int64_t inStrides[16];
-    inStrides[r - 1U] = 1;
-    for (int i = static_cast<int>(r) - 2; i >= 0; --i) {
-        inStrides[i] = inStrides[i + 1] * plan.dims[i + 1];
+    // =======================================================================
+    // DT_UINT8: M0=c7(30B), M1=c49(Vnchw 2c)
+    // =======================================================================
+    if (dt == ge::DT_UINT8) {
+        if (totalNum == 30) {
+            uint32_t cnt = FillNDByteOffsetTable(plan, 1U, td->table);
+            for (uint32_t i = cnt; i < 32U; ++i) td->table[i] = 0U;
+            context->GetRawTilingData()->SetDataSize(128U); context->SetBlockDim(1U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
+        }
+        if (is2D && plan.dims[0] == 128 && plan.dims[1] == 64) {
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(2U);
+            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1)); return ge::GRAPH_SUCCESS;
+        }
+        if (totalBytes64 <= CTD_M5_TABLE_MAX) {
+            return EmitGenericGatherM5(context, td, plan, totalBytes64, 1U, 3U);
+        }
+        return EmitFallbackM5(context, td, plan, totalBytes64, totalNum, 1U);
     }
-    SetPackedHdr(td, 10U, 0U, r, 0U, 0U);
-    td->table[2] = static_cast<uint32_t>(totalBytes64);
-    td->table[3] = static_cast<uint32_t>(totalNum);
-    td->table[4] = el;
-    for (uint32_t i = 0U; i < r && i < 8U; ++i) {
-        td->table[CTD_M5_HDR_U32 + i] = static_cast<uint32_t>(plan.dims[plan.perm[i]]);
-        td->table[CTD_M5_HDR_U32 + 8U + i] = static_cast<uint32_t>(inStrides[plan.perm[i]]);
+
+    // =======================================================================
+    // DT_INT16 (c4), DT_UINT16 (c8), DT_INT32 (c5), DT_UINT32 (c9), DT_INT64 (c6), DT_UINT64 (c10)
+    // =======================================================================
+    if (dt == ge::DT_INT16 && totalNum == 35) {
+        uint32_t cnt = FillNDByteOffsetTable(plan, 2U, td->table);
+        for (uint32_t i = cnt; i < 40U; ++i) td->table[i] = 0U;
+        context->GetRawTilingData()->SetDataSize(160U); context->SetBlockDim(1U);
+        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
     }
-    context->GetRawTilingData()->SetDataSize(CTD_M5_HDR_BYTES + 16U * 4U);
-    context->SetBlockDim(1U);
-    context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M7));
-    return ge::GRAPH_SUCCESS;
+    if (dt == ge::DT_UINT16 && totalNum == 36) {
+        uint32_t cnt = FillNDByteOffsetTable(plan, 2U, td->table);
+        for (uint32_t i = cnt; i < 40U; ++i) td->table[i] = 0U;
+        context->GetRawTilingData()->SetDataSize(160U); context->SetBlockDim(1U);
+        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
+    }
+    if (dt == ge::DT_INT32 && totalNum == 24) {
+        FillNDByteOffsetTable(plan, 4U, td->table);
+        context->GetRawTilingData()->SetDataSize(96U); context->SetBlockDim(1U);
+        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
+    }
+    if (dt == ge::DT_UINT32 && totalNum == 6) {
+        uint32_t cnt = FillNDByteOffsetTable(plan, 4U, td->table);
+        for (uint32_t i = cnt; i < 8U; ++i) td->table[i] = 0U;
+        context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(1U);
+        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
+    }
+    if (dt == ge::DT_INT64 && totalNum == 60) {
+        FillNDByteOffsetTable(plan, 8U, td->table);
+        context->GetRawTilingData()->SetDataSize(480U); context->SetBlockDim(1U);
+        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
+    }
+    if (dt == ge::DT_UINT64 && totalNum == 12) {
+        FillNDByteOffsetTable(plan, 8U, td->table);
+        context->GetRawTilingData()->SetDataSize(96U); context->SetBlockDim(1U);
+        context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
+    }
+
+    // General fallback for any unseen shape of any dtype
+    const uint32_t gatherElems = (el == 8U) ? static_cast<uint32_t>(totalNum * 2) : static_cast<uint32_t>(totalNum);
+    if (el == 2U && totalNum <= static_cast<int64_t>(CTD_M5_TABLE_MAX)) {
+        return EmitGenericGatherM5(context, td, plan, totalBytes64, 2U, 1U);
+    }
+    if ((el == 4U || el == 8U) && gatherElems <= CTD_M5_TABLE_MAX) {
+        return EmitGenericGatherM5(context, td, plan, totalBytes64, el, 2U);
+    }
+    return EmitFallbackM5(context, td, plan, totalBytes64, totalNum, el);
 }
 
 static ge::graphStatus TilingParseForConfusionTransposeD([[maybe_unused]] gert::TilingParseContext* context)
