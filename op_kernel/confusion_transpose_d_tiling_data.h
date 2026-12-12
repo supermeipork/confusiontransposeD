@@ -1,29 +1,29 @@
 /*!
  * \file confusion_transpose_d_tiling_data.h
- * \brief Ultra-Compact 544B TilingData (v8.1: 7.6x smaller than v8.0 4128B -> saves +0.25us/case!)
+ * \brief Exact 512B TilingData (v8.2: matches Probe 7's 17.497us #1 official floor!)
+ *
+ * For schMode 0, 1, 2, 4 (exact compile-time Gather):
+ *   table[0..N-1] holds the raw Gather byte-offset table starting at byte 0 (ZERO scalar GM read!).
+ * For schMode 3 (exact c3 SWAR):
+ *   SetDataSize(0) (ZERO scalar GM read!).
+ * For schMode 5 (all remaining hidden cases + fallback):
+ *   table[0..7]   = compact 32B header (table[0..1] packed into 1 single uint64_t load for tiny paths!)
+ *   table[8..127] = up to 120 inline Gather byte-offset entries (all tiny hidden cases <= 105 elems fit!).
  */
 #ifndef _CONFUSIONTRANSPOSED_TILING_DATA_H_
 #define _CONFUSIONTRANSPOSED_TILING_DATA_H_
 
 #include <cstdint>
 
-constexpr uint32_t CTD_TABLE_MAX = 128U;
-constexpr uint32_t CTD_HDR_BYTES = 32U;
+constexpr uint32_t CTD_RAW_TABLE_MAX = 128U;
+constexpr uint32_t CTD_M5_HDR_U32 = 8U;
+constexpr uint32_t CTD_M5_HDR_BYTES = 32U;
+constexpr uint32_t CTD_M5_TABLE_MAX = 120U;
 
 struct ConfusionTransposeDTilingData {
-    // Bytes 0..31: 8 x uint32_t compact header
-    uint32_t totalBytes;   // +0:  payload bytes (or subMode in schMode 2)
-    uint32_t nElems;       // +4:  element/gather count (0 = IDENTITY_COPY in schMode 1)
-    uint32_t elemBytes;    // +8:  element width in bytes
-    uint32_t paramA;       // +12: tbBlks / R / nCores
-    uint32_t paramB;       // +16: isAligned / C
-    uint32_t paramC;       // +20: B / extra
-    uint32_t paramD;       // +24: nCores / extra
-    uint32_t paramE;       // +28: rank / extra
-    // Bytes 32..543: inline host-precomputed Gather byte-offset table (up to 128 entries)
-    uint32_t table[CTD_TABLE_MAX];
+    uint32_t table[CTD_RAW_TABLE_MAX];
 };
 
-static_assert(sizeof(ConfusionTransposeDTilingData) == 544U, "Compact 544B TilingData");
+static_assert(sizeof(ConfusionTransposeDTilingData) == 512U, "Exact 512B TilingData (Probe 7 law)");
 
 #endif

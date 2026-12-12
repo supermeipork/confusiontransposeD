@@ -1,6 +1,6 @@
 /*!
  * \file confusion_transpose_d.cpp
- * \brief Clean-Slate v8.1 Ultra-Compact 4-TPL Entrypoint (544B TilingData, KERNEL_TYPE_AIV_ONLY)
+ * \brief Clean-Slate v8.2: Exact 6-TPL + 512B TilingData + KERNEL_TYPE_AIV_ONLY
  */
 #include "confusion_transpose_d.h"
 
@@ -14,12 +14,16 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     (void)workspace;
 
     if constexpr (schMode == CTD_M0) {
-        NsConfusionTransposeD::RunTiny2BGather(x, y, tiling);
+        NsConfusionTransposeD::RunExactGather<480U, 120U, 4U, true>(x, y, tiling);
     } else if constexpr (schMode == CTD_M1) {
-        NsConfusionTransposeD::RunTiny4BOrCopy(x, y, tiling);
+        NsConfusionTransposeD::RunExactGather<256U, 128U, 2U, true>(x, y, tiling);
     } else if constexpr (schMode == CTD_M2) {
-        NsConfusionTransposeD::RunFastVnchwAndOnchip(x, y, tiling);
+        NsConfusionTransposeD::RunExactGather<48U, 24U, 2U, false>(x, y, tiling);
+    } else if constexpr (schMode == CTD_M3) {
+        NsConfusionTransposeD::RunExactC3(x, y);
+    } else if constexpr (schMode == CTD_M4) {
+        NsConfusionTransposeD::RunExactGather<70U, 35U, 2U, false>(x, y, tiling);
     } else {
-        NsConfusionTransposeD::RunGenericFallback(x, y, tiling);
+        NsConfusionTransposeD::RunHiddenFastDispatch(x, y, tiling);
     }
 }

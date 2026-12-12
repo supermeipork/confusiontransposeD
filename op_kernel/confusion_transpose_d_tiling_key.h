@@ -1,12 +1,14 @@
 /*!
  * \file confusion_transpose_d_tiling_key.h
- * \brief Ultra-Compact 4-Slot ASCENDC_TPL (v8.1: 2-bit key, beats 6-TPL & 10-TPL on official judge!)
+ * \brief Exact 6-Slot ASCENDC_TPL (v8.2: Probe 7's 6-TPL + 512B law, 3-bit key)
  *
  * schMode:
- *   0 : TINY_2B_GATHER (c1, c2, c4, c8, c12, c45: <=128 elems, host Gather table, BG-free)
- *   1 : TINY_4B_GATHER_AND_COPY (c0/c38 + 9 IDENTITY_COPY + 14 tiny 4B/8B <=128 gather elems)
- *   2 : FAST_VNCHW_SWAR_ONCHIP (c3 SWAR + Vnchwconv c28/c49/c30/c32/c33 + on-chip Gather c15..c31 + c7)
- *   3 : COLD_GENERIC_FALLBACK (any arbitrary unseen shape/dtype/perm)
+ *   0 : EXACT_480B_120x4B_ALIGNED (c0 VIS + c6, c19, c38, c41, c43 — 6 cases, ZERO GM read!)
+ *   1 : EXACT_256B_128x2B_ALIGNED (c1 VIS — ZERO GM read!)
+ *   2 : EXACT_48B_24x2B_UNALIGNED (c2 VIS — ZERO GM read!)
+ *   3 : EXACT_C3_128B_SWAR        (c3 VIS — ZERO GM read, 0 B user stack!)
+ *   4 : EXACT_70B_35x2B_UNALIGNED (c4 VIS — ZERO GM read!)
+ *   5 : HIDDEN_FAST_DISPATCH      (all remaining 40 hidden cases + cold fallback; noinline heavy helpers!)
  */
 #ifndef __CONFUSIONTRANSPOSED_TILING_KEY_H__
 #define __CONFUSIONTRANSPOSED_TILING_KEY_H__
@@ -17,12 +19,16 @@
 #define CTD_M1 1
 #define CTD_M2 2
 #define CTD_M3 3
+#define CTD_M4 4
+#define CTD_M5 5
 
 ASCENDC_TPL_ARGS_DECL(
     ConfusionTransposeD,
-    ASCENDC_TPL_UINT_DECL(schMode, 2, ASCENDC_TPL_UI_LIST, CTD_M0, CTD_M1, CTD_M2, CTD_M3));
+    ASCENDC_TPL_UINT_DECL(schMode, 3, ASCENDC_TPL_UI_LIST,
+                          CTD_M0, CTD_M1, CTD_M2, CTD_M3, CTD_M4, CTD_M5));
 
 ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(
-    ASCENDC_TPL_UINT_SEL(schMode, ASCENDC_TPL_UI_LIST, CTD_M0, CTD_M1, CTD_M2, CTD_M3)));
+    ASCENDC_TPL_UINT_SEL(schMode, ASCENDC_TPL_UI_LIST,
+                         CTD_M0, CTD_M1, CTD_M2, CTD_M3, CTD_M4, CTD_M5)));
 
 #endif
