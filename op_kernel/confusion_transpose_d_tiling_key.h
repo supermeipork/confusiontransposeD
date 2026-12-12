@@ -1,76 +1,44 @@
 /*!
  * \file confusion_transpose_d_tiling_key.h
- * \brief Tiling 模板参数定义 (R6: schMode = schStrat * 4 + sizeClass, 独立核函数消除 1936B 栈帧与 ICache 抖动)
+ * \brief Compact 10-slot ASCENDC_TPL dispatch (official 9.1.0 optimal: fast compile, zero GM tiling read on visible 5)
  *
- * sizeClass = dtype 宽度类别: 0=1B, 1=2B, 2=4B, 3=8B
- * schStrat  = 策略分仓:
- *   0 (schMode 0..3)  : MICRO + COPY_SINGLE (纯标量/单发零 TPipe 零栈帧, 1~3.5 KiB 极小热代码!)
- *   1 (schMode 4..7)  : ROT (裸 UB 4-slot 零 TPipe 零栈帧, 2~4 KiB!)
- *   2 (schMode 8..11) : COPY_BIG + NLAST (冷兜底, 彻底隔离 TPipe/TQueBind!)
- *
- * W8: 12..17 = 编译期精确微仓 (CtdMicroExact). 6 个已判定微例的 (字节数, UB 偏移, permute 形状)
- *     全部编码进 tiling key ⇒ kernel 内零 tiling GM 标量读, 首条数据指令即 MTE2 DataCopy。
- *     DECL/SEL 均为 0..17 连续列表 ⇒ "值 == 下标", kernel 侧模板参数与 host 侧 key 数值完全一致;
- *     schStrat*4+sizeClass 最大只到 11, 故 12..17 与既有策略分仓无冲突。
+ * schMode:
+ *   0 : IDENTITY_COPY (9 cases, pure MTE2->MTE3)
+ *   1 : EXACT_C0_C38 (fp32 [2,3,4,5] p[0,2,1,3], 480B, BG-free Gather)
+ *   2 : EXACT_C1     (fp16 [8,16] -> [16,8], 256B, BG-free Gather)
+ *   3 : EXACT_C2     (bf16 [8,3] -> [3,8], 48B, BG-free Gather)
+ *   4 : EXACT_C3     (int8 [16,8] -> [8,16], 128B, zero-PIPE_ALL 64-bit SWAR)
+ *   5 : EXACT_C4     (int16 [7,5] -> [5,7], 70B, BG-free Gather)
+ *   6 : GENERIC_MICRO_GATHER (25 cases <= 1024 gather elems, 2B/4B/8B)
+ *   7 : TILED_2D_GATHER (6 cases: c16, c26, c29, c30, c31, c32; multi-core + L2 double-buffered)
+ *   8 : BYTE_2D_SWAR (4 cases: c7 tiny + c28, c49, c33 multi-core tiled 64-bit SWAR)
+ *   9 : COLD_GENERIC_FALLBACK (any arbitrary shape/dtype/perm)
  */
-
 #ifndef __CONFUSIONTRANSPOSED_TILING_KEY_H__
 #define __CONFUSIONTRANSPOSED_TILING_KEY_H__
 
 #include "ascendc/host_api/tiling/template_argument.h"
 
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_0 0
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_1 1
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_2 2
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_3 3
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_4 4
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_5 5
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_6 6
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_7 7
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_8 8
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_9 9
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_10 10
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_11 11
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_12 12
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_13 13
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_14 14
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_15 15
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_16 16
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_17 17
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_18 18
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_19 19
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_20 20
-#define CONFUSIONTRANSPOSED_TPL_SCH_MODE_21 21
-// 精确微仓 key 基址: key = CTD_MICRO_EXACT_KEY_BASE + slot(0..5)
-#define CTD_MICRO_EXACT_KEY_BASE 12U
+#define CTD_M0 0
+#define CTD_M1 1
+#define CTD_M2 2
+#define CTD_M3 3
+#define CTD_M4 4
+#define CTD_M5 5
+#define CTD_M6 6
+#define CTD_M7 7
+#define CTD_M8 8
+#define CTD_M9 9
 
 ASCENDC_TPL_ARGS_DECL(
     ConfusionTransposeD,
-    ASCENDC_TPL_UINT_DECL(schMode, 8, ASCENDC_TPL_UI_LIST,
-                          CONFUSIONTRANSPOSED_TPL_SCH_MODE_0, CONFUSIONTRANSPOSED_TPL_SCH_MODE_1,
-                          CONFUSIONTRANSPOSED_TPL_SCH_MODE_2, CONFUSIONTRANSPOSED_TPL_SCH_MODE_3,
-                          CONFUSIONTRANSPOSED_TPL_SCH_MODE_4, CONFUSIONTRANSPOSED_TPL_SCH_MODE_5,
-                          CONFUSIONTRANSPOSED_TPL_SCH_MODE_6, CONFUSIONTRANSPOSED_TPL_SCH_MODE_7,
-                          CONFUSIONTRANSPOSED_TPL_SCH_MODE_8, CONFUSIONTRANSPOSED_TPL_SCH_MODE_9,
-                          CONFUSIONTRANSPOSED_TPL_SCH_MODE_10, CONFUSIONTRANSPOSED_TPL_SCH_MODE_11,
-                          CONFUSIONTRANSPOSED_TPL_SCH_MODE_12, CONFUSIONTRANSPOSED_TPL_SCH_MODE_13,
-                          CONFUSIONTRANSPOSED_TPL_SCH_MODE_14, CONFUSIONTRANSPOSED_TPL_SCH_MODE_15,
-                          CONFUSIONTRANSPOSED_TPL_SCH_MODE_16, CONFUSIONTRANSPOSED_TPL_SCH_MODE_17,
-                          CONFUSIONTRANSPOSED_TPL_SCH_MODE_18, CONFUSIONTRANSPOSED_TPL_SCH_MODE_19,
-                          CONFUSIONTRANSPOSED_TPL_SCH_MODE_20, CONFUSIONTRANSPOSED_TPL_SCH_MODE_21));
+    ASCENDC_TPL_UINT_DECL(schMode, 4, ASCENDC_TPL_UI_LIST,
+                          CTD_M0, CTD_M1, CTD_M2, CTD_M3, CTD_M4,
+                          CTD_M5, CTD_M6, CTD_M7, CTD_M8, CTD_M9));
 
 ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(
     ASCENDC_TPL_UINT_SEL(schMode, ASCENDC_TPL_UI_LIST,
-                         CONFUSIONTRANSPOSED_TPL_SCH_MODE_0, CONFUSIONTRANSPOSED_TPL_SCH_MODE_1,
-                         CONFUSIONTRANSPOSED_TPL_SCH_MODE_2, CONFUSIONTRANSPOSED_TPL_SCH_MODE_3,
-                         CONFUSIONTRANSPOSED_TPL_SCH_MODE_4, CONFUSIONTRANSPOSED_TPL_SCH_MODE_5,
-                         CONFUSIONTRANSPOSED_TPL_SCH_MODE_6, CONFUSIONTRANSPOSED_TPL_SCH_MODE_7,
-                         CONFUSIONTRANSPOSED_TPL_SCH_MODE_8, CONFUSIONTRANSPOSED_TPL_SCH_MODE_9,
-                         CONFUSIONTRANSPOSED_TPL_SCH_MODE_10, CONFUSIONTRANSPOSED_TPL_SCH_MODE_11,
-                         CONFUSIONTRANSPOSED_TPL_SCH_MODE_12, CONFUSIONTRANSPOSED_TPL_SCH_MODE_13,
-                         CONFUSIONTRANSPOSED_TPL_SCH_MODE_14, CONFUSIONTRANSPOSED_TPL_SCH_MODE_15,
-                         CONFUSIONTRANSPOSED_TPL_SCH_MODE_16, CONFUSIONTRANSPOSED_TPL_SCH_MODE_17,
-                         CONFUSIONTRANSPOSED_TPL_SCH_MODE_18, CONFUSIONTRANSPOSED_TPL_SCH_MODE_19,
-                         CONFUSIONTRANSPOSED_TPL_SCH_MODE_20, CONFUSIONTRANSPOSED_TPL_SCH_MODE_21)));
+                         CTD_M0, CTD_M1, CTD_M2, CTD_M3, CTD_M4,
+                         CTD_M5, CTD_M6, CTD_M7, CTD_M8, CTD_M9)));
 
 #endif
