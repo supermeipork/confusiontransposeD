@@ -1,6 +1,6 @@
 /*!
  * \file confusion_transpose_d.cpp
- * \brief Clean-Slate v8.2: Exact 6-TPL + 512B TilingData + KERNEL_TYPE_AIV_ONLY
+ * \brief Clean-Slate v8.3: 8-TPL (3-bit) + 512B TilingData + 0B-Stack Tiny Isolation
  */
 #include "confusion_transpose_d.h"
 
@@ -23,7 +23,11 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
         NsConfusionTransposeD::RunExactC3(x, y);
     } else if constexpr (schMode == CTD_M4) {
         NsConfusionTransposeD::RunExactGather<70U, 35U, 2U, false>(x, y, tiling);
+    } else if constexpr (schMode == CTD_M5) {
+        NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
+    } else if constexpr (schMode == CTD_M6) {
+        NsConfusionTransposeD::RunTinyHiddenGather(x, y, tiling);
     } else {
-        NsConfusionTransposeD::RunHiddenFastDispatch(x, y, tiling);
+        NsConfusionTransposeD::RunCompactHeavyHardware(x, y, tiling);
     }
 }
