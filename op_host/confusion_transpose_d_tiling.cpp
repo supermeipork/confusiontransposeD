@@ -306,6 +306,13 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                 context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
                 return ge::GRAPH_SUCCESS;
             }
+            if (R == 128U && C == 128U) {
+                SetPackedHdr(td, 11U, 0U, 0U, 0U, 0U); // c29 1-core 64KB contiguous bank-free!
+                context->GetRawTilingData()->SetDataSize(32U);
+                context->SetBlockDim(1U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
+                return ge::GRAPH_SUCCESS;
+            }
             if ((R % 32U == 0U) && (C % 32U == 0U) && ((C - 32U) * 4U / 32U <= 65535U) && ((R - 32U) * 4U / 32U <= 65535U)) {
                 const uint32_t tilesR = R >> 5, tilesC = C >> 5;
                 const uint32_t totalTiles = tilesR * tilesC;
@@ -329,7 +336,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
             }
             if (R == 63U && C == 32U) {
                 SetPackedHdr(td, 8U, 2U, 0U, 0U, 0U);
-                context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(4U);
+                context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(1U);
                 context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5)); return ge::GRAPH_SUCCESS;
             }
             if (R == 1008U && C == 4U) {
@@ -399,7 +406,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M2)); return ge::GRAPH_SUCCESS;
         }
         if (isBatch2D && plan.dims[0] == 64 && plan.dims[1] == 256 && plan.dims[2] == 64) {
-            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(40U);
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(32U);
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M3)); return ge::GRAPH_SUCCESS;
         }
         if (totalNum <= static_cast<int64_t>(CTD_M5_TABLE_MAX)) {
@@ -442,7 +449,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1)); return ge::GRAPH_SUCCESS;
         }
         if (is2D && plan.dims[0] == 128 && plan.dims[1] == 16384) {
-            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(40U);
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(32U);
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M2)); return ge::GRAPH_SUCCESS;
         }
         if (totalBytes64 <= CTD_M5_TABLE_MAX) {
