@@ -347,17 +347,22 @@ __aicore__ inline void RunC32Vnchw(GM_ADDR x, GM_ADDR y)
         WaitFlag<HardEvent::MTE2_V>(ev);
         if (k >= 2U) WaitFlag<HardEvent::MTE3_V>(ev);
         uint64_t inB = (uint64_t)inBuf[s].GetPhyAddr(), outB = (uint64_t)outBuf[s].GetPhyAddr();
-        for (uint32_t cs = 0U; cs < 4U; ++cs) {
-            for (uint32_t i = 0U; i < 16U; ++i) {
-                srcList[i] = inB + (i * 64U + cs * 16U) * 2U;
-                dstList[i] = outB + ((cs * 16U + i) * 256U) * 2U;
-            }
-            TransDataTo5HD<uint16_t>(dstList, srcList, p);
-        }
-        if (k + 2U < 4U) SetFlag<HardEvent::V_MTE2>(ev);
-        SetFlag<HardEvent::V_MTE3>(ev); WaitFlag<HardEvent::V_MTE3>(ev);
         GlobalTensor<uint16_t> gy; gy.SetGlobalBuffer((__gm__ uint16_t*)y + static_cast<uint64_t>(b0 + k) * 16384U, 16384U);
-        DataCopy(gy, outBuf[s], cp);
+        DataCopyParams cw{1, 256, 0, 0};   // 8KB per 16-row col-group
+        // per-cs: TransData 8KB then MTE3-write 8KB, pipelined one stage behind (V || MTE3 overlap)
+        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + (i * 64U) * 2U;              dstList[i] = outB + (i * 256U) * 2U; }
+        TransDataTo5HD<uint16_t>(dstList, srcList, p); SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
+        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + (i * 64U + 16U) * 2U;        dstList[i] = outB + ((16U + i) * 256U) * 2U; }
+        TransDataTo5HD<uint16_t>(dstList, srcList, p); SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID2); DataCopy(gy, outBuf[s], cw);
+        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + (i * 64U + 32U) * 2U;        dstList[i] = outB + ((32U + i) * 256U) * 2U; }
+        TransDataTo5HD<uint16_t>(dstList, srcList, p); SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID3); DataCopy(gy[16U * 256U], outBuf[s][16U * 256U], cw);
+        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + (i * 64U + 48U) * 2U;        dstList[i] = outB + ((48U + i) * 256U) * 2U; }
+        TransDataTo5HD<uint16_t>(dstList, srcList, p); SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
+        if (k + 2U < 4U) SetFlag<HardEvent::V_MTE2>(ev);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID2); DataCopy(gy[32U * 256U], outBuf[s][32U * 256U], cw);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID3); DataCopy(gy[48U * 256U], outBuf[s][48U * 256U], cw);
         if (k + 2U < 4U) SetFlag<HardEvent::MTE3_V>(ev);
     }
 }
