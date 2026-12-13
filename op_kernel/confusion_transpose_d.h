@@ -22,7 +22,7 @@ __aicore__ inline void RunExactGather(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
 {
     LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 512U);
     LocalTensor<uint8_t> out(TPosition::VECOUT, 768U, 512U);
-    LocalTensor<uint32_t> off(TPosition::VECIN, 1536U, 128U);
+    LocalTensor<uint32_t> off(TPosition::VECIN, 1664U, 128U);
     GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, kBytes);
     GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, kBytes);
     GlobalTensor<uint32_t> gt; gt.SetGlobalBuffer((__gm__ uint32_t*)tiling, kElems);
@@ -46,6 +46,18 @@ __aicore__ inline void RunExactGather(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
     } else {
         DataCopyPad(gy, out, DataCopyExtParams{1, kBytes, 0, 0, 0});
     }
+}
+
+template <uint32_t kBytes>
+__aicore__ inline void RunExactAlignedCopy(GM_ADDR x, GM_ADDR y)
+{
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, kBytes);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, kBytes);
+    LocalTensor<uint8_t> ub(TPosition::VECIN, 0U, kBytes);
+    DataCopyParams cp{1, static_cast<uint16_t>(kBytes / 32U), 0, 0};
+    DataCopy(ub, gx, cp);
+    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+    DataCopy(gy, ub, cp);
 }
 
 __aicore__ inline void RunExactCopy4B(GM_ADDR x, GM_ADDR y)
@@ -138,7 +150,7 @@ __aicore__ inline void RunTiny4BGather(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
     uint32_t nElems = (w1 >> 16) & 0xFFFFU;
     LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 512U);
     LocalTensor<uint8_t> out(TPosition::VECOUT, 768U, 512U);
-    LocalTensor<uint32_t> off(TPosition::VECIN, 1536U, 128U);
+    LocalTensor<uint32_t> off(TPosition::VECIN, 1664U, 128U);
     GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, totalBytes);
     GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, totalBytes);
     GlobalTensor<uint32_t> gt; gt.SetGlobalBuffer((__gm__ uint32_t*)(tiling + CTD_M5_HDR_BYTES), tbBlks * 8U);
@@ -456,6 +468,25 @@ __aicore__ inline void RunGeneric1BOrFallback(GM_ADDR x, GM_ADDR y, GM_ADDR tili
 // ---------------------------------------------------------------------------
 // ULTRA-COMPACT fp32-ONLY Binary-Tree Adds Engine (~3.5 KB total, replaces 44 Adds!)
 // ---------------------------------------------------------------------------
+__aicore__ inline void RunVnchw32Block(
+    uint64_t inBase, uint64_t outBase,
+    uint32_t inRowBytes, uint32_t outRowBytes,
+    uint8_t repTimes, uint16_t dstRep, uint16_t srcRep)
+{
+    uint64_t src[16], dst[16];
+    #pragma unroll
+    for (uint32_t i = 0U; i < 16U; ++i) src[i] = inBase + i * inRowBytes;
+    #pragma unroll
+    for (uint32_t c = 0U; c < 8U; ++c) {
+        dst[2U * c]      = outBase + c * outRowBytes;
+        dst[2U * c + 1U] = outBase + c * outRowBytes + 32U;
+    }
+    TransDataTo5HDParams p;
+    p.dstHighHalf = false; p.srcHighHalf = false;
+    p.repeatTimes = repTimes; p.dstRepStride = dstRep; p.srcRepStride = srcRep;
+    TransDataTo5HD<uint32_t>(dst, src, p);
+}
+
 __aicore__ inline void GenTreeAdds(LocalTensor<int32_t>& off, uint32_t initCnt, uint32_t totalCnt, int32_t step)
 {
     for (uint32_t s = initCnt; s < totalCnt; s <<= 1U) {
@@ -475,33 +506,29 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
     uint32_t arg16 = (w0 >> 16) & 0xFFFFU;
     uint32_t blk = GetBlockIdx();
 
-    // subMode 7: c29 [128, 128] fp32 -> 4c CONTIGUOUS 16KB WRITE (2.01us warm vs 2.69us, zero div/mod!)
+    // subMode 7: c29 [128, 128] fp32 -> 4c NATIVE TransDataTo5HD<uint32_t> (ZERO Gather, ZERO GenTree!)
     if (subMode == 7U) {
         if (blk >= 4U) return;
         LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 5120U);
         LocalTensor<uint32_t> out(TPosition::VECOUT, 20736U, 4096U);
-        LocalTensor<int32_t> off(TPosition::VECIN, 37376U, 4096U);
         GlobalTensor<uint32_t> gx; gx.SetGlobalBuffer((__gm__ uint32_t*)x + blk * 32U, 16384U);
         GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y + blk * 4096U, 4096U);
         DataCopy(in, gx, DataCopyParams{128, 4, 12, 1});
-        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        __ubuf__ int32_t* pOff = (__ubuf__ int32_t*)off.GetPhyAddr();
-        for (uint32_t r = 0U; r < 8U; ++r) pOff[r] = static_cast<int32_t>(r * 160U);
-        SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
-        GenTreeAdds(off, 8U, 128U, 8 * 160);
-        GenTreeAdds(off, 128U, 4096U, 4);
-        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        Gather(out, in, off.ReinterpretCast<uint32_t>(), 0U, 4096U);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        uint64_t ib = (uint64_t)in.GetPhyAddr(), ob = (uint64_t)out.GetPhyAddr();
+        for (uint32_t cs = 0U; cs < 4U; ++cs) {
+            RunVnchw32Block(ib + cs * 32U, ob + cs * 4096U, 160U, 512U, 8, 2, 80);
+        }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         DataCopy(gy, out, DataCopyParams{1, 512, 0, 0});
         return;
     }
 
-    // subMode 6: c31 [32, 32768] fp32 -> 32c EXACT 8 tiles/core TRUE 3-stage overlapped double-buffer (saves -1.08us official launch tax!)
+    // subMode 6: c31 [32, 32768] fp32 -> 16c NATIVE TransDataTo5HD<uint32_t> TRUE 3-stage pipe (-3.39us official!)
     if (subMode == 6U) {
-        if (blk >= 32U) return;
-        uint32_t myTiles = 8U;
-        uint32_t startT = blk * 8U;
+        if (blk >= 16U) return;
+        uint32_t myTiles = 16U;
+        uint32_t startT = blk * 16U;
         LocalTensor<uint32_t> inBuf[2] = {
             LocalTensor<uint32_t>(TPosition::VECIN, 0U, 4352U),
             LocalTensor<uint32_t>(TPosition::VECIN, 34304U, 4352U)
@@ -510,7 +537,6 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
             LocalTensor<uint32_t>(TPosition::VECOUT, 17664U, 4096U),
             LocalTensor<uint32_t>(TPosition::VECOUT, 51968U, 4096U)
         };
-        LocalTensor<int32_t> off(TPosition::VECIN, 68608U, 4096U);
         DataCopyParams cpIn{32, 16, 4080, 1};
         DataCopyParams cpOut{1, 512, 0, 0};
         {
@@ -518,11 +544,6 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
             DataCopy(inBuf[0], gx0, cpIn);
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         }
-        __ubuf__ int32_t* pOff = (__ubuf__ int32_t*)off.GetPhyAddr();
-        for (uint32_t r = 0U; r < 32U; ++r) pOff[r] = static_cast<int32_t>(r * 544U);
-        SetFlag<HardEvent::S_V>(EVENT_ID2); WaitFlag<HardEvent::S_V>(EVENT_ID2);
-        GenTreeAdds(off, 32U, 4096U, 4);
-        LocalTensor<uint32_t> uOff = off.ReinterpretCast<uint32_t>();
         for (uint32_t k = 0U; k < myTiles; ++k) {
             uint32_t s = k & 1U;
             uint32_t sn = s ^ 1U;
@@ -536,7 +557,9 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
             }
             WaitFlag<HardEvent::MTE2_V>(ev);
             if (k >= 2U) WaitFlag<HardEvent::MTE3_V>(ev);
-            Gather(outBuf[s], inBuf[s], uOff, 0U, 4096U);
+            uint64_t ib = (uint64_t)inBuf[s].GetPhyAddr(), ob = (uint64_t)outBuf[s].GetPhyAddr();
+            RunVnchw32Block(ib,            ob,       544U, 128U, 16, 32, 1);
+            RunVnchw32Block(ib + 16U*544U, ob + 64U, 544U, 128U, 16, 32, 1);
             if (k + 2U < myTiles) SetFlag<HardEvent::V_MTE2>(ev);
             SetFlag<HardEvent::V_MTE3>(ev); WaitFlag<HardEvent::V_MTE3>(ev);
             GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y + static_cast<uint64_t>(startT + k) * 4096U, 4096U);
