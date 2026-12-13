@@ -48,6 +48,61 @@ __aicore__ inline void RunExactGather(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
     }
 }
 
+template <typename ElemT, uint32_t kR, uint32_t kC, bool kAligned>
+__aicore__ inline void RunExact2DZeroTiling(GM_ADDR x, GM_ADDR y)
+{
+    constexpr uint32_t kBytes = kR * kC * sizeof(ElemT);
+    constexpr uint32_t kUbBytes = (kBytes + 31U) & ~31U;
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0U, kUbBytes);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, 256U, kUbBytes);
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, kBytes);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, kBytes);
+    if constexpr (kAligned) {
+        DataCopy(in, gx, DataCopyParams{1, static_cast<uint16_t>(kBytes / 32U), 0, 0});
+    } else {
+        DataCopyPad(in, gx, DataCopyExtParams{1, kBytes, 0, 0, 0}, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+    }
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID0); WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    const __ubuf__ ElemT* s = (const __ubuf__ ElemT*)in.GetPhyAddr();
+    __ubuf__ ElemT* d = (__ubuf__ ElemT*)out.GetPhyAddr();
+    #pragma unroll
+    for (uint32_t c = 0U; c < kC; ++c) {
+        #pragma unroll
+        for (uint32_t r = 0U; r < kR; ++r) {
+            d[c * kR + r] = s[r * kC + c];
+        }
+    }
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID0); WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    if constexpr (kAligned) {
+        DataCopy(gy, out, DataCopyParams{1, static_cast<uint16_t>(kBytes / 32U), 0, 0});
+    } else {
+        DataCopyPad(gy, out, DataCopyExtParams{1, kBytes, 0, 0, 0});
+    }
+}
+
+__aicore__ inline void RunExactC2ZeroTiling(GM_ADDR x, GM_ADDR y)
+{
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 64U);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, 256U, 64U);
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 48U);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, 48U);
+    DataCopyExtParams ep{1, 48U, 0, 0, 0};
+    DataCopyPad(in, gx, ep, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID0); WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    const __ubuf__ uint16_t* s = (const __ubuf__ uint16_t*)in.GetPhyAddr();
+    __ubuf__ uint16_t* d = (__ubuf__ uint16_t*)out.GetPhyAddr();
+    #pragma unroll
+    for (uint32_t k = 0U; k < 3U; ++k) {
+        #pragma unroll
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            d[(k * 4U + i) * 2U]      = s[(i * 2U) * 3U + k];
+            d[(k * 4U + i) * 2U + 1U] = s[(i * 2U + 1U) * 3U + k];
+        }
+    }
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID0); WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    DataCopyPad(gy, out, ep);
+}
+
 __aicore__ inline void RunExactCopy4B(GM_ADDR x, GM_ADDR y)
 {
     GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 4U);
