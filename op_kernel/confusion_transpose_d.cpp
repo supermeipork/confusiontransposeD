@@ -90,7 +90,7 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     } else if constexpr (Tag::isInt8) {
         // int8.o (~3.5 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExactC3(x, y);                                    // c3 VIS
+            NsConfusionTransposeD::RunExactC3(x, y, tiling);                            // c3 VIS (pure Vector Cast->Gather->Cast!)
         } else if constexpr (schMode == CTD_M1) {
             NsConfusionTransposeD::RunC28Vnchw(x, y);                                   // c28 HID
         } else if constexpr (schMode == CTD_M2) {
@@ -103,7 +103,7 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     } else if constexpr (Tag::isUint8) {
         // uint8.o (~2.5 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExactC7Swar(x, y);                                // c7 HID (30B zero-tiling 64-bit SWAR!)
+            NsConfusionTransposeD::RunExactC7Vec(x, y, tiling);                         // c7 HID (pure Vector Cast->Gather->Cast!)
         } else if constexpr (schMode == CTD_M1) {
             NsConfusionTransposeD::RunC49Vnchw(x, y);                                   // c49 HID (2c)
         } else if constexpr (schMode == CTD_M4) {

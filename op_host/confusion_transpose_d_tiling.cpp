@@ -430,7 +430,8 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     // =======================================================================
     if (dt == ge::DT_INT8) {
         if (is2D && plan.dims[0] == 16 && plan.dims[1] == 8) {
-            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(1U);
+            FillNDByteOffsetTable(plan, 2U, td->table);
+            context->GetRawTilingData()->SetDataSize(512U); context->SetBlockDim(1U);
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
         }
         if (is2D && plan.dims[0] == 32 && plan.dims[1] == 64) {
@@ -452,7 +453,9 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     // =======================================================================
     if (dt == ge::DT_UINT8) {
         if (isBatch2D && plan.dims[0] == 3 && plan.dims[1] == 2 && plan.dims[2] == 5) {
-            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(1U);
+            uint32_t cnt = FillNDByteOffsetTable(plan, 2U, td->table);
+            for (uint32_t i = cnt; i < 32U; ++i) td->table[i] = 0U;
+            context->GetRawTilingData()->SetDataSize(128U); context->SetBlockDim(1U);
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
         }
         if (is2D && plan.dims[0] == 128 && plan.dims[1] == 64) {

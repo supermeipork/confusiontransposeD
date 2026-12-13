@@ -60,81 +60,49 @@ __aicore__ inline void RunExactCopy4B(GM_ADDR x, GM_ADDR y)
     DataCopyPad(gy, ub, ep);
 }
 
-__aicore__ inline void Xpose2x5Bytes(uint64_t r0, uint64_t r1, uint64_t& lo8, uint64_t& hi2)
+__aicore__ inline void RunExactC7Vec(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
 {
-    lo8 = ((r0 & 0xFFULL)) | ((r1 & 0xFFULL) << 8) |
-          (((r0 >> 8) & 0xFFULL) << 16) | (((r1 >> 8) & 0xFFULL) << 24) |
-          (((r0 >> 16) & 0xFFULL) << 32) | (((r1 >> 16) & 0xFFULL) << 40) |
-          (((r0 >> 24) & 0xFFULL) << 48) | (((r1 >> 24) & 0xFFULL) << 56);
-    hi2 = ((r0 >> 32) & 0xFFULL) | (((r1 >> 32) & 0xFFULL) << 8);
-}
-
-__aicore__ inline void RunExactC7Swar(GM_ADDR x, GM_ADDR y)
-{
-    LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 32U);
-    LocalTensor<uint8_t> out(TPosition::VECOUT, 256U, 32U);
+    LocalTensor<uint8_t> in8(TPosition::VECIN, 0U, 32U);
+    LocalTensor<half> in16(TPosition::VECIN, 256U, 32U);
+    LocalTensor<half> out16(TPosition::VECOUT, 768U, 32U);
+    LocalTensor<uint8_t> out8(TPosition::VECOUT, 1280U, 32U);
+    LocalTensor<uint32_t> off(TPosition::VECIN, 1536U, 32U);
     GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 30U);
     GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, 30U);
+    GlobalTensor<uint32_t> gt; gt.SetGlobalBuffer((__gm__ uint32_t*)tiling, 32U);
     DataCopyExtParams ep{1, 30U, 0, 0, 0};
-    DataCopyPad(in, gx, ep, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
-    SetFlag<HardEvent::MTE2_S>(EVENT_ID0); WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-    const __ubuf__ uint64_t* s64 = (const __ubuf__ uint64_t*)in.GetPhyAddr();
-    __ubuf__ uint64_t* d64 = (__ubuf__ uint64_t*)out.GetPhyAddr();
-    uint64_t w0 = s64[0], w1 = s64[1], w2 = s64[2], w3 = s64[3];
-    uint64_t a0, a1, b0, b1, c0, c1;
-    Xpose2x5Bytes(w0, (w0 >> 40) | (w1 << 24), a0, a1);
-    Xpose2x5Bytes(w1 >> 16, (w1 >> 56) | (w2 << 8), b0, b1);
-    Xpose2x5Bytes((w2 >> 32) | (w3 << 32), w3 >> 8, c0, c1);
-    d64[0] = a0;
-    d64[1] = a1 | (b0 << 16);
-    d64[2] = (b0 >> 48) | (b1 << 16) | (c0 << 32);
-    d64[3] = (c0 >> 32) | (c1 << 32);
-    SetFlag<HardEvent::S_MTE3>(EVENT_ID0); WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-    DataCopyPad(gy, out, ep);
+    DataCopyPad(in8, gx, ep, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+    DataCopy(off, gt, DataCopyParams{1, 4, 0, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    Cast(in16, in8, RoundMode::CAST_NONE, 32);
+    PipeBarrier<PIPE_V>();
+    Gather(out16.ReinterpretCast<uint16_t>(), in16.ReinterpretCast<uint16_t>(), off, 0, 30U);
+    PipeBarrier<PIPE_V>();
+    Cast(out8, out16, RoundMode::CAST_RINT, 32);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    DataCopyPad(gy, out8, ep);
 }
 
-__aicore__ inline void Swizzle8x8Bytes(
-    uint64_t& r0, uint64_t& r1, uint64_t& r2, uint64_t& r3,
-    uint64_t& r4, uint64_t& r5, uint64_t& r6, uint64_t& r7)
+__aicore__ inline void RunExactC3(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
 {
-    uint64_t t;
-    t = ((r0 >> 8) ^ r1) & 0x00FF00FF00FF00FFULL; r0 ^= (t << 8); r1 ^= t;
-    t = ((r2 >> 8) ^ r3) & 0x00FF00FF00FF00FFULL; r2 ^= (t << 8); r3 ^= t;
-    t = ((r4 >> 8) ^ r5) & 0x00FF00FF00FF00FFULL; r4 ^= (t << 8); r5 ^= t;
-    t = ((r6 >> 8) ^ r7) & 0x00FF00FF00FF00FFULL; r6 ^= (t << 8); r7 ^= t;
-    t = ((r0 >> 16) ^ r2) & 0x0000FFFF0000FFFFULL; r0 ^= (t << 16); r2 ^= t;
-    t = ((r1 >> 16) ^ r3) & 0x0000FFFF0000FFFFULL; r1 ^= (t << 16); r3 ^= t;
-    t = ((r4 >> 16) ^ r6) & 0x0000FFFF0000FFFFULL; r4 ^= (t << 16); r6 ^= t;
-    t = ((r5 >> 16) ^ r7) & 0x0000FFFF0000FFFFULL; r5 ^= (t << 16); r7 ^= t;
-    t = ((r0 >> 32) ^ r4) & 0x00000000FFFFFFFFULL; r0 ^= (t << 32); r4 ^= t;
-    t = ((r1 >> 32) ^ r5) & 0x00000000FFFFFFFFULL; r1 ^= (t << 32); r5 ^= t;
-    t = ((r2 >> 32) ^ r6) & 0x00000000FFFFFFFFULL; r2 ^= (t << 32); r6 ^= t;
-    t = ((r3 >> 32) ^ r7) & 0x00000000FFFFFFFFULL; r3 ^= (t << 32); r7 ^= t;
-}
-
-__aicore__ inline void RunExactC3(GM_ADDR x, GM_ADDR y)
-{
-    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 128U);
-    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, 128U);
-    LocalTensor<uint8_t> uIn(TPosition::VECIN, 0U, 128U);
-    LocalTensor<uint8_t> uOut(TPosition::VECOUT, 256U, 128U);
-    DataCopyParams cp{1, 4, 0, 0};
-    DataCopy(uIn, gx, cp);
-    SetFlag<HardEvent::MTE2_S>(EVENT_ID0); WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-    const __ubuf__ uint64_t* __restrict__ qIn = (const __ubuf__ uint64_t*)uIn.GetPhyAddr();
-    __ubuf__ uint64_t* __restrict__ qOut = (__ubuf__ uint64_t*)uOut.GetPhyAddr();
-    uint64_t w0 = qIn[0], w1 = qIn[1], w2 = qIn[2], w3 = qIn[3];
-    uint64_t w4 = qIn[4], w5 = qIn[5], w6 = qIn[6], w7 = qIn[7];
-    uint64_t w8 = qIn[8], w9 = qIn[9], wa = qIn[10], wb = qIn[11];
-    uint64_t wc = qIn[12], wd = qIn[13], we = qIn[14], wf = qIn[15];
-    Swizzle8x8Bytes(w0, w1, w2, w3, w4, w5, w6, w7);
-    Swizzle8x8Bytes(w8, w9, wa, wb, wc, wd, we, wf);
-    qOut[0] = w0;  qOut[1] = w8;  qOut[2] = w1;  qOut[3] = w9;
-    qOut[4] = w2;  qOut[5] = wa;  qOut[6] = w3;  qOut[7] = wb;
-    qOut[8] = w4;  qOut[9] = wc;  qOut[10] = w5; qOut[11] = wd;
-    qOut[12] = w6; qOut[13] = we; qOut[14] = w7; qOut[15] = wf;
-    SetFlag<HardEvent::S_MTE3>(EVENT_ID0); WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-    DataCopy(gy, uOut, cp);
+    LocalTensor<int8_t> in8(TPosition::VECIN, 0U, 128U);
+    LocalTensor<half> in16(TPosition::VECIN, 256U, 128U);
+    LocalTensor<half> out16(TPosition::VECOUT, 768U, 128U);
+    LocalTensor<int8_t> out8(TPosition::VECOUT, 1280U, 128U);
+    LocalTensor<uint32_t> off(TPosition::VECIN, 1536U, 128U);
+    GlobalTensor<int8_t> gx; gx.SetGlobalBuffer((__gm__ int8_t*)x, 128U);
+    GlobalTensor<int8_t> gy; gy.SetGlobalBuffer((__gm__ int8_t*)y, 128U);
+    GlobalTensor<uint32_t> gt; gt.SetGlobalBuffer((__gm__ uint32_t*)tiling, 128U);
+    DataCopy(in8, gx, DataCopyParams{1, 4, 0, 0});
+    DataCopy(off, gt, DataCopyParams{1, 16, 0, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    Cast(in16, in8, RoundMode::CAST_NONE, 128);
+    PipeBarrier<PIPE_V>();
+    Gather(out16.ReinterpretCast<uint16_t>(), in16.ReinterpretCast<uint16_t>(), off, 0, 128U);
+    PipeBarrier<PIPE_V>();
+    Cast(out8, out16, RoundMode::CAST_RINT, 128);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    DataCopy(gy, out8, DataCopyParams{1, 4, 0, 0});
 }
 
 __aicore__ inline void RunTinyIdentityCopy(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
