@@ -47,19 +47,19 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     using Tag = NsConfusionTransposeD::DtypeTag<DTYPE_X>;
 
     if constexpr (Tag::isFloat) {
-        // fp32.o (ultra-compact 6-slot + native Vnchw32 for c31/c29/c16!):
+        // fp32.o (~8 KB total, ZERO 1B/2B/Vnchwconv code!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExactGather<480U, 120U, 4U, true>(x, y, tiling);  // c0, c19, c38, c41, c43
+            NsConfusionTransposeD::RunExactGather<480U, 120U, 4U, true>(x, y, tiling); // c0, c19, c38, c41, c43
         } else if constexpr (schMode == CTD_M1) {
-            NsConfusionTransposeD::RunExactGather<96U, 24U, 4U, true>(x, y, tiling);    // c39, c44
+            NsConfusionTransposeD::RunExactGather<96U, 24U, 4U, true>(x, y, tiling);   // c39, c44
         } else if constexpr (schMode == CTD_M2) {
-            NsConfusionTransposeD::RunExactCopy4B(x, y);                                 // c14, c46
+            NsConfusionTransposeD::RunExactCopy4B(x, y);                                // c14, c46
         } else if constexpr (schMode == CTD_M3) {
-            NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);                    // c13, c22, c34, c35, c40, c42
+            NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);                   // c13, c22, c34, c35, c40, c42
         } else if constexpr (schMode == CTD_M4) {
-            NsConfusionTransposeD::RunTiny4BGather(x, y, tiling);                        // c11, c21, c23..c27, c36, c37, c48
+            NsConfusionTransposeD::RunTiny4BGather(x, y, tiling);                       // c11, c21, c23, c24, c25, c27, c36, c37, c48
         } else {
-            NsConfusionTransposeD::RunFp32HeavyAdds(x, y, tiling);                       // c15..c20, c26, c29, c31, large id
+            NsConfusionTransposeD::RunFp32HeavyAdds(x, y, tiling);                      // c15..c20, c26, c29, c31, large id, fallback
         }
     } else if constexpr (Tag::isHalf) {
         // fp16.o (~3.5 KB total!):
@@ -68,20 +68,20 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
         } else if constexpr (schMode == CTD_M1) {
             NsConfusionTransposeD::RunExactGather<128U, 64U, 2U, true>(x, y, tiling);  // c45 HID
         } else if constexpr (schMode == CTD_M2) {
-            NsConfusionTransposeD::RunC30Vnchw(x, y);                                   // c30 HID (4c)
+            NsConfusionTransposeD::RunC30Vnchw(x, y);                                   // c30 HID (8c)
         } else if constexpr (schMode == CTD_M3) {
-            NsConfusionTransposeD::RunC32Vnchw(x, y);                                   // c32 HID (16c)
+            NsConfusionTransposeD::RunC32Vnchw(x, y);                                   // c32 HID (40c 32KB burst)
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
-        } else if constexpr (schMode == CTD_M5) {
+        } else {
             NsConfusionTransposeD::RunGeneric2BOrFallback(x, y, tiling);
         }
     } else if constexpr (Tag::isBf16) {
-        // bf16.o (~1.5 KB total, ZERO GM tiling for c2 & c12!):
+        // bf16.o (~1.8 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExactC2ZeroTiling(x, y);                          // c2 VIS (48B ZERO tiling!)
+            NsConfusionTransposeD::RunExactGather<48U, 24U, 2U, false>(x, y, tiling);  // c2 VIS
         } else if constexpr (schMode == CTD_M1) {
-            NsConfusionTransposeD::RunExact2DZeroTiling<uint16_t, 8U, 4U, true>(x, y); // c12 HID (64B ZERO tiling!)
+            NsConfusionTransposeD::RunExactGather<64U, 32U, 2U, true>(x, y, tiling);   // c12 HID
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
         } else if constexpr (schMode == CTD_M5) {
@@ -90,7 +90,7 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     } else if constexpr (Tag::isInt8) {
         // int8.o (~3.5 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExactC3(x, y);                                    // c3 VIS (zero-tiling SWAR!)
+            NsConfusionTransposeD::RunExactC3(x, y);                                    // c3 VIS
         } else if constexpr (schMode == CTD_M1) {
             NsConfusionTransposeD::RunC28Vnchw(x, y);                                   // c28 HID
         } else if constexpr (schMode == CTD_M2) {
@@ -103,7 +103,7 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     } else if constexpr (Tag::isUint8) {
         // uint8.o (~2.5 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExactC7Swar(x, y);                                // c7 HID (zero-tiling 64-bit SWAR!)
+            NsConfusionTransposeD::RunExactC7Swar(x, y);                                // c7 HID (30B zero-tiling 64-bit SWAR!)
         } else if constexpr (schMode == CTD_M1) {
             NsConfusionTransposeD::RunC49Vnchw(x, y);                                   // c49 HID (2c)
         } else if constexpr (schMode == CTD_M4) {
@@ -112,38 +112,38 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
             NsConfusionTransposeD::RunGeneric1BOrFallback(x, y, tiling);
         }
     } else if constexpr (Tag::isInt16) {
-        // int16.o (~1.2 KB total, ZERO GM tiling!):
+        // int16.o (~1.5 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExact2DZeroTiling<uint16_t, 5U, 7U, false>(x, y); // c4 VIS (70B ZERO tiling!)
+            NsConfusionTransposeD::RunExactGather<70U, 35U, 2U, false>(x, y, tiling);  // c4 VIS
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
         } else if constexpr (schMode == CTD_M5) {
             NsConfusionTransposeD::RunGeneric2BOrFallback(x, y, tiling);
         }
     } else if constexpr (Tag::isUint16) {
-        // uint16.o (~1.2 KB total, ZERO GM tiling!):
+        // uint16.o (~1.5 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExact2DZeroTiling<uint16_t, 4U, 9U, false>(x, y); // c8 HID (72B ZERO tiling!)
+            NsConfusionTransposeD::RunExactGather<72U, 36U, 2U, false>(x, y, tiling);  // c8 HID
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
         } else if constexpr (schMode == CTD_M5) {
             NsConfusionTransposeD::RunGeneric2BOrFallback(x, y, tiling);
         }
     } else if constexpr (Tag::isInt32) {
-        // int32.o (~1.5 KB total, ZERO GM tiling!):
+        // int32.o (~1.8 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExact2DZeroTiling<uint32_t, 6U, 4U, true>(x, y);  // c5 HID (96B ZERO tiling!)
+            NsConfusionTransposeD::RunExactGather<96U, 24U, 4U, true>(x, y, tiling);   // c5 HID
         } else if constexpr (schMode == CTD_M1) {
-            NsConfusionTransposeD::RunExactCopy4B(x, y);                                 // c47 HID
+            NsConfusionTransposeD::RunExactCopy4B(x, y);                                // c47 HID
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
         } else if constexpr (schMode == CTD_M5) {
             NsConfusionTransposeD::RunGeneric4B8BOrFallback(x, y, tiling);
         }
     } else if constexpr (Tag::isUint32) {
-        // uint32.o (~1.2 KB total, ZERO GM tiling!):
+        // uint32.o (~1.5 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExact2DZeroTiling<uint32_t, 3U, 2U, false>(x, y); // c9 HID (24B ZERO tiling!)
+            NsConfusionTransposeD::RunExactGather<24U, 6U, 4U, false>(x, y, tiling);   // c9 HID
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
         } else if constexpr (schMode == CTD_M5) {
@@ -152,16 +152,16 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     } else if constexpr (Tag::isInt64) {
         // int64.o (~1.5 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExactGather<480U, 120U, 4U, true>(x, y, tiling);  // c6 HID
+            NsConfusionTransposeD::RunExactGather<480U, 120U, 4U, true>(x, y, tiling); // c6 HID
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
         } else if constexpr (schMode == CTD_M5) {
             NsConfusionTransposeD::RunGeneric4B8BOrFallback(x, y, tiling);
         }
     } else {
-        // uint64.o (~1.2 KB total, ZERO GM tiling!):
+        // uint64.o (~1.5 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExact2DZeroTiling<uint64_t, 6U, 2U, true>(x, y);  // c10 HID (96B ZERO tiling!)
+            NsConfusionTransposeD::RunExactGather<96U, 24U, 4U, true>(x, y, tiling);   // c10 HID
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
         } else if constexpr (schMode == CTD_M5) {
