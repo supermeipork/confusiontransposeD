@@ -226,9 +226,30 @@ __aicore__ inline void RunC28Vnchw(GM_ADDR x, GM_ADDR y)
     DataCopy(gy, out, DataCopyParams{1, 64, 0, 0});
 }
 
-// c49 [128, 64] uint8 -> 1-core 8KB contiguous burst (ZERO 2-core STARS fanout, ZERO strided reads!)
+// Half-block byte transpose: exactly calls 1+2 (highCols=false) or 3+4 (highCols=true) of RunVnchw8Block
+__aicore__ inline void RunVnchw8Half(
+    uint64_t inBase, uint64_t outBase,
+    uint32_t inRowBytes, uint32_t outRowBytes,
+    uint8_t repTimes, uint16_t dstRep, uint16_t srcRep, bool highCols)
+{
+    uint64_t srcLo[16], srcHi[16], dst[16];
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        srcLo[i] = inBase + i * inRowBytes;
+        srcHi[i] = inBase + (i + 16U) * inRowBytes;
+        dst[i]   = outBase + i * outRowBytes;
+    }
+    TransDataTo5HDParams p;
+    p.repeatTimes = repTimes; p.dstRepStride = dstRep; p.srcRepStride = srcRep;
+    p.srcHighHalf = highCols;
+    p.dstHighHalf = false; TransDataTo5HD<uint8_t>(dst, srcLo, p);
+    p.dstHighHalf = true;  TransDataTo5HD<uint8_t>(dst, srcHi, p);
+}
+
+// c49 [128, 64] uint8 -> 4-core (2 column-chunks x 2 output halves), 2048B contiguous write per core
 __aicore__ inline void RunC49Vnchw(GM_ADDR x, GM_ADDR y)
 {
+    uint32_t blk = GetBlockIdx();
+    if (blk >= 4U) return;
     LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 8192U);
     LocalTensor<uint8_t> out(TPosition::VECOUT, 8448U, 8192U);
     GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 8192U);
@@ -236,11 +257,9 @@ __aicore__ inline void RunC49Vnchw(GM_ADDR x, GM_ADDR y)
     DataCopy(in, gx, DataCopyParams{1, 256, 0, 0});
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
     uint64_t inBase = (uint64_t)in.GetPhyAddr(), outBase = (uint64_t)out.GetPhyAddr();
-    for (uint32_t cs = 0U; cs < 2U; ++cs) {
-        RunVnchw8Block(inBase + cs * 32U, outBase + cs * 4096U, 64U, 128U, 4, 1, 64);
-    }
+    RunVnchw8Half(inBase + (blk >> 1U) * 32U, outBase + blk * 2048U, 64U, 128U, 4U, 1U, 64U, ((blk & 1U) != 0U));
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    DataCopy(gy, out, DataCopyParams{1, 256, 0, 0});
+    DataCopy(gy[blk * 2048U], out[blk * 2048U], DataCopyParams{1, 64, 0, 0});
 }
 
 __aicore__ inline void RunC33Vnchw(GM_ADDR x, GM_ADDR y)

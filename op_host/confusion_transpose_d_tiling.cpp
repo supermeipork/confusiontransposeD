@@ -456,7 +456,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
         }
         if (is2D && plan.dims[0] == 128 && plan.dims[1] == 64) {
-            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(1U);
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(4U);
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1)); return ge::GRAPH_SUCCESS;
         }
         if (totalBytes64 <= CTD_M5_TABLE_MAX) {
