@@ -246,38 +246,31 @@ __aicore__ inline void RunC49Vnchw(GM_ADDR x, GM_ADDR y)
 __aicore__ inline void RunC33Vnchw(GM_ADDR x, GM_ADDR y)
 {
     uint32_t blk = GetBlockIdx();
-    if (blk >= 40U) return;
-    uint32_t nS = (blk < 8U) ? 4U : 3U;
-    uint32_t startS = (blk < 8U) ? (blk * 4U) : (32U + (blk - 8U) * 3U);
-    LocalTensor<uint8_t> inBuf[2] = {
-        LocalTensor<uint8_t>(TPosition::VECIN, 0U, 16384U),
-        LocalTensor<uint8_t>(TPosition::VECIN, 33280U, 16384U)
-    };
+    if (blk >= 32U) return;
+    uint32_t startS = blk * 4U;
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 65536U);
     LocalTensor<uint8_t> outBuf[2] = {
-        LocalTensor<uint8_t>(TPosition::VECOUT, 16640U, 16384U),
-        LocalTensor<uint8_t>(TPosition::VECOUT, 49920U, 16384U)
+        LocalTensor<uint8_t>(TPosition::VECOUT, 65536U, 16384U),
+        LocalTensor<uint8_t>(TPosition::VECOUT, 81920U, 16384U)
     };
-    DataCopyParams cpIn{128, 4, 508, 0};
-    DataCopyParams cpOut{1, 512, 0, 0};
-    for (uint32_t k = 0U; k < nS; ++k) {
-        uint32_t sIdx = startS + k;
-        uint32_t s = k & 1U;
+    GlobalTensor<uint8_t> gx;
+    gx.SetGlobalBuffer((__gm__ uint8_t*)x + static_cast<uint64_t>(startS) * 128U, 128U * 16384U);
+    DataCopy(in, gx, DataCopyParams{128, 16, 496, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    uint64_t inBase = (uint64_t)in.GetPhyAddr();
+    uint64_t outBase[2] = { (uint64_t)outBuf[0].GetPhyAddr(), (uint64_t)outBuf[1].GetPhyAddr() };
+    GlobalTensor<uint8_t> gy;
+    gy.SetGlobalBuffer((__gm__ uint8_t*)y + static_cast<uint64_t>(startS) * 16384U, 64U * 16384U);
+    for (uint32_t c = 0U; c < 4U; ++c) {
+        uint32_t s = c & 1U;
         event_t ev = (s == 0U) ? EVENT_ID0 : EVENT_ID1;
-        if (k >= 2U) WaitFlag<HardEvent::V_MTE2>(ev);
-        GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x + sIdx * 128U, 128U * 16384U);
-        DataCopy(inBuf[s], gx, cpIn);
-        SetFlag<HardEvent::MTE2_V>(ev); WaitFlag<HardEvent::MTE2_V>(ev);
-        if (k >= 2U) WaitFlag<HardEvent::MTE3_V>(ev);
-        uint64_t inBase = (uint64_t)inBuf[s].GetPhyAddr();
-        uint64_t outBase = (uint64_t)outBuf[s].GetPhyAddr();
+        if (c >= 2U) WaitFlag<HardEvent::MTE3_V>(ev);
         for (uint32_t cs = 0U; cs < 4U; ++cs) {
-            RunVnchw8Block(inBase + cs * 32U, outBase + cs * 4096U, 128U, 128U, 4, 1, 128);
+            RunVnchw8Block(inBase + c * 128U + cs * 32U, outBase[s] + cs * 4096U, 512U, 128U, 4, 1, 512);
         }
-        if (k + 2U < nS) SetFlag<HardEvent::V_MTE2>(ev);
         SetFlag<HardEvent::V_MTE3>(ev); WaitFlag<HardEvent::V_MTE3>(ev);
-        GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y + static_cast<uint64_t>(sIdx) * 16384U, 16384U);
-        DataCopy(gy, outBuf[s], cpOut);
-        if (k + 2U < nS) SetFlag<HardEvent::MTE3_V>(ev);
+        DataCopy(gy[c * 16384U], outBuf[s], DataCopyParams{1, 512, 0, 0});
+        if (c + 2U < 4U) SetFlag<HardEvent::MTE3_V>(ev);
     }
 }
 
