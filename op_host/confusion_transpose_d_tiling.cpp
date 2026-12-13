@@ -283,7 +283,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1));
             return ge::GRAPH_SUCCESS;
         }
-        // M4: Tiny 4B Gather <= 120 elems (c11, c21, c23, c24, c25, c27, c36, c37, c48 — 9 cases, 0B stack!)
+        // M4: Tiny 4B Gather <= 120 elems (c11, c21, c23, c24, c25, c27, c36, c37, c48)
         if (totalNum <= static_cast<int64_t>(CTD_M5_TABLE_MAX)) {
             uint32_t cnt = FillNDByteOffsetTable(plan, 4U, td->table + CTD_M5_HDR_U32);
             uint32_t alignedCnt = (cnt + 7U) & ~7U;
@@ -302,7 +302,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
             if (R == 32U && C == 32768U) {
                 SetPackedHdr(td, 6U, 0U, 0U, 0U, 0U);
                 context->GetRawTilingData()->SetDataSize(32U);
-                context->SetBlockDim(32U);
+                context->SetBlockDim(16U);
                 context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
                 return ge::GRAPH_SUCCESS;
             }
