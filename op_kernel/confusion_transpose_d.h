@@ -301,15 +301,21 @@ __aicore__ inline void RunC30Vnchw(GM_ADDR x, GM_ADDR y)
     TransDataTo5HDParams p;
     p.dstHighHalf = false; p.srcHighHalf = false; p.repeatTimes = 4; p.srcRepStride = 144; p.dstRepStride = 1;
     uint64_t srcList[16], dstList[16];
-    for (uint32_t cs = 0U; cs < 8U; ++cs) {
-        for (uint32_t i = 0U; i < 16U; ++i) {
-            srcList[i] = inBase + i * 288U + cs * 32U;
-            dstList[i] = outBase + (cs * 16U + i) * 160U;
-        }
+    DataCopyParams cw{16, 4, 1, 12};   // 16 strided output rows of one cs (128B each, 512B GM stride)
+    for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inBase + i * 288U; dstList[i] = outBase + i * 160U; }
+    TransDataTo5HD<uint16_t>(dstList, srcList, p); SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
+    for (uint32_t cs = 1U; cs < 8U; ++cs) {
+        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inBase + i * 288U + cs * 32U; dstList[i] = outBase + (cs * 16U + i) * 160U; }
         TransDataTo5HD<uint16_t>(dstList, srcList, p);
+        event_t es = (cs & 1U) ? EVENT_ID3 : EVENT_ID2;
+        event_t ew = ((cs - 1U) & 1U) ? EVENT_ID3 : EVENT_ID2;
+        SetFlag<HardEvent::V_MTE3>(es);
+        WaitFlag<HardEvent::V_MTE3>(ew);                 // write cs-1 while cs transData runs
+        uint32_t pc = cs - 1U;
+        DataCopy(gy[pc * 16U * 256U], out[pc * 16U * 80U], cw);
     }
-    SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    DataCopy(gy, out, DataCopyParams{128, 4, 1, 12});
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID3);
+    DataCopy(gy[7U * 16U * 256U], out[7U * 16U * 80U], cw);
 }
 
 // c32 [64, 256, 64] fp16 -> 16-core TRUE 3-stage double-buffered pipeline (saves -2.16us official launch tax!)
