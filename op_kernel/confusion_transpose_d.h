@@ -265,9 +265,9 @@ __aicore__ inline void RunC49Vnchw(GM_ADDR x, GM_ADDR y)
 __aicore__ inline void RunC33Vnchw(GM_ADDR x, GM_ADDR y)
 {
     uint32_t blk = GetBlockIdx();
-    if (blk >= 40U) return;
-    uint32_t nS = (blk < 8U) ? 4U : 3U;
-    uint32_t startS = (blk < 8U) ? (blk * 4U) : (32U + (blk - 8U) * 3U);
+    if (blk >= 32U) return;
+    uint32_t nS = 4U;
+    uint32_t startS = blk * 4U;
     LocalTensor<uint8_t> inBuf[2] = {
         LocalTensor<uint8_t>(TPosition::VECIN, 0U, 16384U),
         LocalTensor<uint8_t>(TPosition::VECIN, 33280U, 16384U)
