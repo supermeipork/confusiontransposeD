@@ -589,23 +589,25 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
     if (subMode == 8U || subMode == 9U) {
         // c26 (1-core 16KB contiguous!) uses 16KB UB layout; others use 4KB UB layout
         if (subMode == 8U && arg8 == 3U) {
+            // c26 [1008,4] fp32 -> [4,1008]: 4 FREE cores (blk<=4), 1008-elem Gather + 1x4032B contiguous write each
+            if (blk >= 4U) return;
             LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 4096U);
-            LocalTensor<uint32_t> out(TPosition::VECOUT, 16640U, 4096U);
-            LocalTensor<int32_t> off(TPosition::VECIN, 33280U, 4096U);
+            LocalTensor<uint32_t> out(TPosition::VECOUT, 16640U, 1024U);
+            LocalTensor<int32_t> off(TPosition::VECIN, 20736U, 1024U);
             GlobalTensor<uint32_t> gx; gx.SetGlobalBuffer((__gm__ uint32_t*)x, 4032U);
-            GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y, 4032U);
+            GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y + static_cast<uint64_t>(blk) * 1008U, 1008U);
             DataCopy(in, gx, DataCopyParams{1, 504, 0, 0});
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             __ubuf__ int32_t* pOff = (__ubuf__ int32_t*)off.GetPhyAddr();
-            for (uint32_t r = 0U; r < 8U; ++r) pOff[r] = static_cast<int32_t>(r * 16U);
+            int32_t base = static_cast<int32_t>(blk * 4U);
+            for (uint32_t r = 0U; r < 8U; ++r) pOff[r] = base + static_cast<int32_t>(r * 16U);
             SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
             GenTreeAdds(off, 8U, 1024U, 128);
-            GenTreeAdds(off, 1024U, 4096U, 4);
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            Gather(out, in, off.ReinterpretCast<uint32_t>(), 0U, 4096U);
+            Gather(out, in, off.ReinterpretCast<uint32_t>(), 0U, 1008U);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             DataCopyExtParams rowOut{1, 4032U, 0, 0, 0};
-            for (uint32_t c = 0U; c < 4U; ++c) DataCopyPad(gy[c * 1008U], out[c * 1024U], rowOut);
+            DataCopyPad(gy, out, rowOut);
             return;
         }
         LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 1024U);
