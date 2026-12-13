@@ -398,47 +398,22 @@ __aicore__ inline void RunLargeIdentity(GM_ADDR x, GM_ADDR y, uint32_t tb, uint3
 
 __aicore__ inline void RunColdFallback(GM_ADDR x, GM_ADDR y, GM_ADDR tiling, uint32_t rank)
 {
+    if (GetBlockIdx() != 0U) return;
     __gm__ const uint32_t* hdr = (__gm__ const uint32_t*)tiling;
     uint32_t nElems = hdr[3], el = hdr[4];
-    uint32_t nCores = (hdr[0] >> 8) & 0xFFU;
-    if (nCores == 0U) nCores = 1U;
-    uint32_t blk = GetBlockIdx();
-    if (blk >= nCores) return;
-    if (nElems == 0U || el == 0U) return;
-    uint32_t per = nElems / nCores;
-    uint32_t remC = nElems % nCores;
-    uint32_t oStart = blk * per + (blk < remC ? blk : remC);
-    uint32_t oCnt = per + (blk < remC ? 1U : 0U);
-    if (oCnt == 0U) return;
     uint32_t outDims[8], mappedStrides[8], coords[8];
     __gm__ const uint32_t* tbl = hdr + CTD_M5_HDR_U32;
-    uint32_t rk = (rank == 0U) ? 1U : rank;
-    if (rk > 8U) rk = 8U;
-    for (uint32_t i = 0U; i < rk; ++i) {
-        if (rank == 0U) { outDims[i] = 1U; mappedStrides[i] = 0U; }
-        else { outDims[i] = tbl[i]; mappedStrides[i] = tbl[8U + i]; }
-        if (outDims[i] == 0U) outDims[i] = 1U;
-        coords[i] = 0U;
-    }
-    uint32_t rest = oStart;
-    for (int d = static_cast<int>(rk) - 1; d >= 0; --d) {
-        uint32_t od = outDims[d];
-        coords[d] = rest % od;
-        rest = rest / od;
+    for (uint32_t i = 0U; i < rank && i < 8U; ++i) {
+        outDims[i] = tbl[i]; mappedStrides[i] = tbl[8U + i]; coords[i] = 0U;
     }
     __gm__ const uint8_t* gIn = (__gm__ const uint8_t*)x;
     __gm__ uint8_t* gOut = (__gm__ uint8_t*)y;
-    uint64_t outOff = static_cast<uint64_t>(oStart) * static_cast<uint64_t>(el);
-    for (uint32_t c = 0U; c < oCnt; ++c) {
+    for (uint32_t o = 0U; o < nElems; ++o) {
         uint32_t inIdx = 0U;
-        for (uint32_t d = 0U; d < rk; ++d) inIdx += coords[d] * mappedStrides[d];
-        uint64_t inOff = static_cast<uint64_t>(inIdx) * static_cast<uint64_t>(el);
-        for (uint32_t b = 0U; b < el; ++b) gOut[outOff + b] = gIn[inOff + b];
-        outOff += static_cast<uint64_t>(el);
-        for (int d = static_cast<int>(rk) - 1; d >= 0; --d) {
-            coords[d]++;
-            if (coords[d] < outDims[d]) break;
-            coords[d] = 0U;
+        for (uint32_t d = 0U; d < rank; ++d) inIdx += coords[d] * mappedStrides[d];
+        for (uint32_t b = 0U; b < el; ++b) gOut[o * el + b] = gIn[inIdx * el + b];
+        for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
+            coords[d]++; if (coords[d] < outDims[d]) break; coords[d] = 0U;
         }
     }
 }
