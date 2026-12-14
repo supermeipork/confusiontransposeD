@@ -526,8 +526,7 @@ __aicore__ inline void GenTreeAdds(LocalTensor<int32_t>& off, uint32_t initCnt, 
     for (uint32_t s = initCnt; s < totalCnt; s <<= 1U) {
         uint32_t cnt = (totalCnt - s < s) ? (totalCnt - s) : s;
         Adds(off[s], off[0], step, static_cast<int32_t>(cnt));
-        PipeBarrier<PIPE_V>();
-        step <<= 1;
+        step <<= 1;   // no PipeBarrier: dependent Adds on the same in-order vector pipe
     }
 }
 
