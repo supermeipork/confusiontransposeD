@@ -318,23 +318,28 @@ __aicore__ inline void RunC30Vnchw(GM_ADDR x, GM_ADDR y)
     DataCopy(gy[7U * 16U * 256U], out[7U * 16U * 80U], cw);
 }
 
-// c32 [64, 256, 64] fp16 -> 16-core TRUE 3-stage double-buffered pipeline (saves -2.16us official launch tax!)
+// c32 [64, 256, 64] fp16 -> 16-core +32B padded output rows (512->544B, bank-conflict-free b16
+// transData) with per-col-group V||MTE3 overlap. MSprof A/B: aiv 4.21->2.29us, vec 3.23->1.07us.
 __aicore__ inline void RunC32Vnchw(GM_ADDR x, GM_ADDR y)
 {
     uint32_t blk = GetBlockIdx();
     if (blk >= 16U) return;
     uint32_t b0 = blk * 4U;
+    constexpr uint32_t kOutPitch = 544U;
+    constexpr uint32_t kOutBytes = 64U * 544U;
     LocalTensor<uint16_t> inBuf[2] = {
         LocalTensor<uint16_t>(TPosition::VECIN, 0U, 16384U),
-        LocalTensor<uint16_t>(TPosition::VECIN, 66048U, 16384U)
+        LocalTensor<uint16_t>(TPosition::VECIN, 32768U, 16384U)
     };
     LocalTensor<uint16_t> outBuf[2] = {
-        LocalTensor<uint16_t>(TPosition::VECOUT, 33024U, 16384U),
-        LocalTensor<uint16_t>(TPosition::VECOUT, 99072U, 16384U)
+        LocalTensor<uint16_t>(TPosition::VECOUT, 65536U, kOutBytes / 2U),
+        LocalTensor<uint16_t>(TPosition::VECOUT, 65536U + kOutBytes, kOutBytes / 2U)
     };
     DataCopyParams cp{1, 1024, 0, 0};
+    DataCopyParams cw{16, 16, 1, 0};
     TransDataTo5HDParams p;
-    p.dstHighHalf = false; p.srcHighHalf = false; p.repeatTimes = 16; p.srcRepStride = 64; p.dstRepStride = 1;
+    p.dstHighHalf = false; p.srcHighHalf = false; p.repeatTimes = 16;
+    p.srcRepStride = 64; p.dstRepStride = 1;
     uint64_t srcList[16], dstList[16];
     {
         GlobalTensor<uint16_t> gx0; gx0.SetGlobalBuffer((__gm__ uint16_t*)x + static_cast<uint64_t>(b0) * 16384U, 16384U);
@@ -354,21 +359,19 @@ __aicore__ inline void RunC32Vnchw(GM_ADDR x, GM_ADDR y)
         if (k >= 2U) WaitFlag<HardEvent::MTE3_V>(ev);
         uint64_t inB = (uint64_t)inBuf[s].GetPhyAddr(), outB = (uint64_t)outBuf[s].GetPhyAddr();
         GlobalTensor<uint16_t> gy; gy.SetGlobalBuffer((__gm__ uint16_t*)y + static_cast<uint64_t>(b0 + k) * 16384U, 16384U);
-        DataCopyParams cw{1, 256, 0, 0};   // 8KB per 16-row col-group
-        // per-cs: TransData 8KB then MTE3-write 8KB, pipelined one stage behind (V || MTE3 overlap)
-        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + (i * 64U) * 2U;              dstList[i] = outB + (i * 256U) * 2U; }
+        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + i * 128U;        dstList[i] = outB + i * kOutPitch; }
         TransDataTo5HD<uint16_t>(dstList, srcList, p); SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
-        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + (i * 64U + 16U) * 2U;        dstList[i] = outB + ((16U + i) * 256U) * 2U; }
+        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + i * 128U + 32U;  dstList[i] = outB + (16U + i) * kOutPitch; }
         TransDataTo5HD<uint16_t>(dstList, srcList, p); SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
-        WaitFlag<HardEvent::V_MTE3>(EVENT_ID2); DataCopy(gy, outBuf[s], cw);
-        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + (i * 64U + 32U) * 2U;        dstList[i] = outB + ((32U + i) * 256U) * 2U; }
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID2); DataCopy(gy[0U], outBuf[s][0U], cw);
+        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + i * 128U + 64U;  dstList[i] = outB + (32U + i) * kOutPitch; }
         TransDataTo5HD<uint16_t>(dstList, srcList, p); SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
-        WaitFlag<HardEvent::V_MTE3>(EVENT_ID3); DataCopy(gy[16U * 256U], outBuf[s][16U * 256U], cw);
-        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + (i * 64U + 48U) * 2U;        dstList[i] = outB + ((48U + i) * 256U) * 2U; }
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID3); DataCopy(gy[16U * 256U], outBuf[s][16U * 272U], cw);
+        for (uint32_t i = 0U; i < 16U; ++i) { srcList[i] = inB + i * 128U + 96U;  dstList[i] = outB + (48U + i) * kOutPitch; }
         TransDataTo5HD<uint16_t>(dstList, srcList, p); SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
         if (k + 2U < 4U) SetFlag<HardEvent::V_MTE2>(ev);
-        WaitFlag<HardEvent::V_MTE3>(EVENT_ID2); DataCopy(gy[32U * 256U], outBuf[s][32U * 256U], cw);
-        WaitFlag<HardEvent::V_MTE3>(EVENT_ID3); DataCopy(gy[48U * 256U], outBuf[s][48U * 256U], cw);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID2); DataCopy(gy[32U * 256U], outBuf[s][32U * 272U], cw);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID3); DataCopy(gy[48U * 256U], outBuf[s][48U * 272U], cw);
         if (k + 2U < 4U) SetFlag<HardEvent::MTE3_V>(ev);
     }
 }

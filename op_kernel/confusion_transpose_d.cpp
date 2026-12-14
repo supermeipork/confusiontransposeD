@@ -71,6 +71,7 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
             NsConfusionTransposeD::RunC30Vnchw(x, y);                                   // c30 HID (4c)
         } else if constexpr (schMode == CTD_M3) {
             NsConfusionTransposeD::RunC32Vnchw(x, y);                                   // c32 HID (16c)
+
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
         } else if constexpr (schMode == CTD_M5) {
