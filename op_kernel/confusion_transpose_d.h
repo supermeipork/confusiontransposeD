@@ -396,26 +396,106 @@ __aicore__ inline void RunC49Vnchw(GM_ADDR x, GM_ADDR y)
     DataCopy(gy[blk * 2048U], out[blk * 2048U], DataCopyParams{1, 64, 0, 0});
 }
 
+__aicore__ inline void Vnchw8OneVld(
+    __ubuf__ uint64_t* dstTab, __ubuf__ uint64_t* srcTab,
+    uint8_t repTimes, uint16_t dstRep, uint16_t srcRep,
+    bool dstHi, bool srcHi)
+{
+    TransDataTo5HDParams p;
+    p.repeatTimes = repTimes;
+    p.dstRepStride = dstRep;
+    p.srcRepStride = srcRep;
+    p.dstHighHalf = dstHi;
+    p.srcHighHalf = srcHi;
+    TransDataTo5HDVldVaRegImpl<uint8_t>(dstTab, srcTab, p);
+}
+
+__aicore__ inline void BuildC33RsTabs(__ubuf__ uint64_t* tp, uint32_t rs, uint32_t inB32, uint32_t outB32)
+{
+    constexpr uint64_t kK = 0x0001000100010001ULL;
+    constexpr uint64_t kCd = 0x000C000800040000ULL;
+    constexpr uint64_t kDd = 0x0010001000100010ULL;
+    constexpr uint64_t kCs = 0x0033002200110000ULL;
+    constexpr uint64_t kDs = 0x0044004400440044ULL;
+    #pragma unroll
+    for (uint32_t h2 = 0U; h2 < 2U; ++h2) {
+        uint64_t a = outB32 + rs + h2 * 64U;
+        uint64_t w = a * kK + kCd;
+        uint32_t idx = (rs * 2U + h2) * 4U;
+        tp[idx + 0U] = w;
+        tp[idx + 1U] = w + kDd;
+        tp[idx + 2U] = w + 2ULL * kDd;
+        tp[idx + 3U] = w + 3ULL * kDd;
+    }
+    #pragma unroll
+    for (uint32_t h1 = 0U; h1 < 2U; ++h1) {
+        uint64_t a = inB32 + rs * 544U + h1 * 272U;
+        uint64_t w = a * kK + kCs;
+        uint32_t idx = 32U + (rs * 2U + h1) * 4U;
+        tp[idx + 0U] = w;
+        tp[idx + 1U] = w + kDs;
+        tp[idx + 2U] = w + 2ULL * kDs;
+        tp[idx + 3U] = w + 3ULL * kDs;
+    }
+}
+
+// c33 [128,128,128] int8 perm(1,2,0): packed VA tables in UB (LD VA on V pipe, no scalar MOVEVA/BAR.V),
+// 8x8KB rs/h1-chunked MTE2 loads so vector starts on the first 16 rows, h1-grouped calls.
 __aicore__ inline void RunC33Vnchw(GM_ADDR x, GM_ADDR y)
 {
     uint32_t blk = GetBlockIdx();
     if (blk >= 32U) return;
     LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 69632U);
     LocalTensor<uint8_t> out(TPosition::VECOUT, 69888U, 65536U);
-    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x + blk * 512U, 128U * 16384U);
+    LocalTensor<uint64_t> tab(TPosition::VECIN, 135680U, 64U);
     GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y + static_cast<uint64_t>(blk) * 65536U, 65536U);
-    DataCopy(in, gx, DataCopyParams{128, 16, 496, 1});
-    SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    uint64_t inBase = (uint64_t)in.GetPhyAddr();
-    uint64_t outBase = (uint64_t)out.GetPhyAddr();
-    for (uint32_t rs = 0U; rs < 4U; ++rs) {
-        RunVnchw8Block(inBase + rs * 17408U, outBase + rs * 32U, 544U, 128U, 16, 128, 1);
+    #pragma unroll
+    for (uint32_t c = 0U; c < 8U; ++c) {
+        GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x + blk * 512U + static_cast<uint64_t>(c) * 16U * 16384U,
+                                                     (128U - c * 16U) * 16384U);
+        DataCopy(in[c * 16U * 544U], gx, DataCopyParams{16, 16, 496, 1});
+        if (c == 0U) SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        else if (c == 1U) SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+        else if (c == 2U) SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
+        else if (c == 3U) SetFlag<HardEvent::MTE2_V>(EVENT_ID3);
+        else if (c == 4U) SetFlag<HardEvent::MTE2_V>(EVENT_ID4);
+        else if (c == 5U) SetFlag<HardEvent::MTE2_V>(EVENT_ID5);
+        else if (c == 6U) SetFlag<HardEvent::MTE2_V>(EVENT_ID6);
+        else SetFlag<HardEvent::MTE2_V>(EVENT_ID7);
+    }
+    const uint32_t inB32 = static_cast<uint32_t>(((uint64_t)in.GetPhyAddr() >> 5U) & 0x1FFFU);
+    const uint32_t outB32 = static_cast<uint32_t>(((uint64_t)out.GetPhyAddr() >> 5U) & 0x1FFFU);
+    __ubuf__ uint64_t* tp = (__ubuf__ uint64_t*)tab.GetPhyAddr();
+    #pragma unroll
+    for (uint32_t rs = 0U; rs < 4U; ++rs) BuildC33RsTabs(tp, rs, inB32, outB32);
+    SetFlag<HardEvent::S_V>(EVENT_ID0); WaitFlag<HardEvent::S_V>(EVENT_ID0);
+    #pragma unroll
+    for (uint32_t c = 0U; c < 8U; ++c) {
+        if (c == 0U) WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        else if (c == 1U) WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+        else if (c == 2U) WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
+        else if (c == 3U) WaitFlag<HardEvent::MTE2_V>(EVENT_ID3);
+        else if (c == 4U) WaitFlag<HardEvent::MTE2_V>(EVENT_ID4);
+        else if (c == 5U) WaitFlag<HardEvent::MTE2_V>(EVENT_ID5);
+        else if (c == 6U) WaitFlag<HardEvent::MTE2_V>(EVENT_ID6);
+        else WaitFlag<HardEvent::MTE2_V>(EVENT_ID7);
+        uint32_t rs = c >> 1U;
+        bool h1 = (c & 1U) != 0U;
+        __ubuf__ uint64_t* d0 = tp + (rs * 2U) * 4U;
+        __ubuf__ uint64_t* d1 = tp + (rs * 2U + 1U) * 4U;
+        __ubuf__ uint64_t* s = tp + 32U + (rs * 2U + (h1 ? 1U : 0U)) * 4U;
+        if (!h1) {
+            Vnchw8OneVld(d0, s, 16, 128, 1, false, false);
+            Vnchw8OneVld(d1, s, 16, 128, 1, false, true );
+        } else {
+            Vnchw8OneVld(d0, s, 16, 128, 1, true,  false);
+            Vnchw8OneVld(d1, s, 16, 128, 1, true,  true );
+        }
     }
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
     DataCopy(gy, out, DataCopyParams{1, 2048, 0, 0});
 }
 
-// c30 [256, 128] fp16 -> 4-core +32B UB bank-conflict-free Vnchwconv
 __aicore__ inline void RunC30Vnchw(GM_ADDR x, GM_ADDR y)
 {
     uint32_t blk = GetBlockIdx();
