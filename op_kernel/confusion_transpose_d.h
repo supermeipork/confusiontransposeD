@@ -545,18 +545,20 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
     // subMode 7: c29 [128, 128] fp32 -> 4c NATIVE TransDataTo5HD<uint32_t> (ZERO Gather, ZERO GenTree!)
     if (subMode == 7U) {
         if (blk >= 4U) return;
+        // Output UB row pitch 576B (512 + 64): the 16 b32 dst ptrs (c*P, c*P+32, c=0..7) become
+        // all distinct mod 512 (no UB bank conflict). ABBA msprof: aiv -0.116us, vec 0.248->0.130.
         LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 5120U);
-        LocalTensor<uint32_t> out(TPosition::VECOUT, 20736U, 4096U);
+        LocalTensor<uint32_t> out(TPosition::VECOUT, 20736U, 4608U);
         GlobalTensor<uint32_t> gx; gx.SetGlobalBuffer((__gm__ uint32_t*)x + blk * 32U, 16384U);
         GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y + blk * 4096U, 4096U);
         DataCopy(in, gx, DataCopyParams{128, 4, 12, 1});
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
         uint64_t ib = (uint64_t)in.GetPhyAddr(), ob = (uint64_t)out.GetPhyAddr();
         for (uint32_t cs = 0U; cs < 4U; ++cs) {
-            RunVnchw32Block(ib + cs * 32U, ob + cs * 4096U, 160U, 512U, 8, 2, 80);
+            RunVnchw32Block(ib + cs * 32U, ob + cs * 4608U, 160U, 576U, 8, 2, 80);
         }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        DataCopy(gy, out, DataCopyParams{1, 512, 0, 0});
+        DataCopy(gy, out, DataCopyParams{32, 16, 2, 0});
         return;
     }
 
