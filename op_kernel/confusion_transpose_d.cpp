@@ -94,7 +94,6 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
             NsConfusionTransposeD::RunExactC3(x, y);                                    // c3 VIS (zero-tiling SWAR!)
         } else if constexpr (schMode == CTD_M1) {
             NsConfusionTransposeD::RunC28Vnchw(x, y);                                   // c28 HID
-
         } else if constexpr (schMode == CTD_M2) {
             NsConfusionTransposeD::RunC33Vnchw(x, y);                                   // c33 HID (40c 16KB burst)
         } else if constexpr (schMode == CTD_M4) {
