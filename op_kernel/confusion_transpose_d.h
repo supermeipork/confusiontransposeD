@@ -71,6 +71,67 @@ __aicore__ inline void RunExactGatherOnChip2B(GM_ADDR x, GM_ADDR y)
     DataCopy(gy, out, DataCopyParams{1, static_cast<uint16_t>(kBytes / 32U), 0, 0});
 }
 
+struct OnChipOp { uint16_t dst; uint16_t src; int32_t add; uint16_t cnt; };
+
+template <uint32_t kBytes, uint32_t kElems, uint32_t kElem, bool kAligned, uint32_t kSeedCnt, uint32_t kNOps>
+__aicore__ inline void RunOnChipGather(GM_ADDR x, GM_ADDR y,
+    const int32_t (&seeds)[kSeedCnt], const OnChipOp (&ops)[kNOps])
+{
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 512U);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, 1024U, 512U);
+    LocalTensor<int32_t> off(TPosition::VECIN, 2048U, 128U);
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, kBytes);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, kBytes);
+    if constexpr (kAligned) {
+        DataCopy(in, gx, DataCopyParams{1, static_cast<uint16_t>(kBytes / 32U), 0, 0});
+    } else {
+        DataCopyPad(in, gx, DataCopyExtParams{1, kBytes, 0, 0, 0}, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+    }
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    __ubuf__ int32_t* p = (__ubuf__ int32_t*)off.GetPhyAddr();
+    #pragma unroll
+    for (uint32_t i = 0; i < kSeedCnt; ++i) p[i] = seeds[i];
+    SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
+    #pragma unroll
+    for (uint32_t k = 0; k < kNOps; ++k) {
+        Adds(off[ops[k].dst], off[ops[k].src], ops[k].add, static_cast<int32_t>(ops[k].cnt));
+    }
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    if constexpr (kElem == 2U) {
+        Gather(out.ReinterpretCast<uint16_t>(), in.ReinterpretCast<uint16_t>(), off.ReinterpretCast<uint32_t>(), 0, kElems);
+    } else {
+        Gather(out.ReinterpretCast<uint32_t>(), in.ReinterpretCast<uint32_t>(), off.ReinterpretCast<uint32_t>(), 0, kElems);
+    }
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    if constexpr (kAligned) {
+        DataCopy(gy, out, DataCopyParams{1, static_cast<uint16_t>(kBytes / 32U), 0, 0});
+    } else {
+        DataCopyPad(gy, out, DataCopyExtParams{1, kBytes, 0, 0, 0});
+    }
+}
+
+// ---- per-case on-chip gather wrappers (A/B variants; fixed shapes) ----
+__aicore__ inline void RunC4OnChip(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[32] = {0,10,20,30,40,50,60,2, 12,22,32,42,52,62,4,14, 24,34,44,54,64,6,16,26,
+                               36,46,56,66,8,18,28,38};
+    const OnChipOp ops[1] = {{32, 0, 48, 3}};
+    RunOnChipGather<70U, 35U, 2U, false>(x, y, seeds, ops);
+}
+__aicore__ inline void RunC5OnChip(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[24] = {0,16,32,48,64,80,4,20,36,52,68,84,8,24,40,56,72,88,12,28,44,60,76,92};
+    const OnChipOp ops[1] = {{0, 0, 0, 0}};
+    RunOnChipGather<96U, 24U, 4U, true>(x, y, seeds, ops);
+}
+__aicore__ inline void RunC6OnChip(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[24] = {0,4,160,164,320,324,40,44, 200,204,360,364,80,84,240,244,
+                               400,404,120,124,280,284,440,444};
+    const OnChipOp ops[3] = {{24, 0, 8, 24}, {48, 0, 16, 48}, {96, 0, 32, 24}};
+    RunOnChipGather<480U, 120U, 4U, true>(x, y, seeds, ops);
+}
+
 __aicore__ inline void RunExactCopy4B(GM_ADDR x, GM_ADDR y)
 {
     GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 4U);
