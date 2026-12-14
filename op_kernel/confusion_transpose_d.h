@@ -783,7 +783,7 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
         LocalTensor<int32_t> off(TPosition::VECIN, 8704U, 1024U);
         __ubuf__ int32_t* pOff = (__ubuf__ int32_t*)off.GetPhyAddr();
         // Unified single-core contiguous 4B Gather: c15 (496), c17 (480), c18 (672), c20 (720)
-        uint32_t nElems = (subMode == 8U) ? ((arg8 == 0U) ? 496U : 480U) : ((arg8 == 0U) ? 672U : 720U);
+        uint32_t nElems = (subMode == 8U) ? ((arg8 == 0U) ? 496U : 480U) : ((arg8 == 0U || arg8 == 4U) ? 672U : 720U);
         uint16_t nBlks = static_cast<uint16_t>(nElems >> 3);
         GlobalTensor<uint32_t> gx; gx.SetGlobalBuffer((__gm__ uint32_t*)x, nElems);
         GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y, nElems);
