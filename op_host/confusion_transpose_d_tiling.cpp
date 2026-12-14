@@ -358,8 +358,17 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
         }
         if (plan.rank == 4U && plan.dims[0] == 4 && plan.dims[1] == 7 && plan.dims[2] == 8 && plan.dims[3] == 3 &&
             plan.perm[0] == 0 && plan.perm[1] == 2 && plan.perm[2] == 1 && plan.perm[3] == 3) {
-            SetPackedHdr(td, 9U, 0U, 0U, 0U, 0U);
-            context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(1U);
+            SetPackedHdr(td, 9U, 4U, 0U, 0U, 0U);
+            uint32_t* t32 = td->table + CTD_M5_HDR_U32;
+            uint32_t idx = 0U;
+            for (uint32_t c = 0U; c < 8U; ++c)
+                for (uint32_t r = 0U; r < 7U; ++r) {
+                    int32_t rb = static_cast<int32_t>(r * 96U) + static_cast<int32_t>(c * 12U);
+                    t32[idx++] = static_cast<uint32_t>(rb);
+                    t32[idx++] = static_cast<uint32_t>(rb + 4);
+                    t32[idx++] = static_cast<uint32_t>(rb + 8);
+                }
+            context->GetRawTilingData()->SetDataSize(32U + 672U); context->SetBlockDim(1U);
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5)); return ge::GRAPH_SUCCESS;
         }
         if (plan.rank == 5U && plan.dims[0] == 2 && plan.dims[1] == 3 && plan.dims[2] == 4 && plan.dims[3] == 5 && plan.dims[4] == 6 &&

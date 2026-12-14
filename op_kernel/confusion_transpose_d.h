@@ -795,16 +795,11 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
             for (uint32_t r = 0U; r < initR; ++r) pOff[r] = static_cast<int32_t>(r * rowStrideB);
             SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
             GenTreeAdds(off, initR, nElems, 4);
-        } else if (arg8 == 0U) {
-            uint32_t idx = 0U;
-            for (uint32_t c = 0U; c < 8U; ++c) {
-                int32_t cb = static_cast<int32_t>(c * 12U);
-                for (uint32_t r = 0U; r < 7U; ++r) {
-                    int32_t rb = static_cast<int32_t>(r * 96U) + cb;
-                    pOff[idx++] = rb; pOff[idx++] = rb + 4; pOff[idx++] = rb + 8;
-                }
-            }
-            SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
+        } else if (arg8 == 4U) {
+            // c18: load int32 base-168 offset table from tiling (replaces 168 scalar stores)
+            GlobalTensor<int32_t> gt; gt.SetGlobalBuffer((__gm__ int32_t*)(tiling + CTD_M5_HDR_BYTES), 168U);
+            DataCopy(off, gt, DataCopyParams{1, 21, 0, 0});
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID2); WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
             GenTreeAdds(off, 168U, 672U, 672);
         } else {
             uint32_t idx = 0U;
