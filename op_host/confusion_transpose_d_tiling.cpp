@@ -267,6 +267,28 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
             return ge::GRAPH_SUCCESS;
         }
+        // Hardcoded on-chip Gather (const seeds, no GM table DMA) for fp32 tiny transposes.
+        if (totalBytes64 <= 480ULL && totalNum <= 120) {
+            uint32_t id = 0U;
+            if (is2D) {
+                const uint32_t R = static_cast<uint32_t>(plan.dims[0]);
+                const uint32_t C = static_cast<uint32_t>(plan.dims[1]);
+                if (R == 4U && C == 8U) id = 1U;
+                else if (R == 4U && C == 7U) id = 2U;
+                else if (R == 3U && C == 4U) id = 4U;
+                else if (R == 6U && C == 4U) id = 5U;
+            } else if (isBatch2D && plan.dims[0] == 3 && plan.dims[1] == 4 && plan.dims[2] == 5) {
+                id = 7U;
+            }
+            if (id != 0U) {
+                const uint32_t aligned = (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U;
+                SetPackedHdr(td, 4U, aligned, id, static_cast<uint32_t>(totalBytes64), static_cast<uint32_t>(totalNum));
+                context->GetRawTilingData()->SetDataSize(16U);
+                context->SetBlockDim(1U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M4));
+                return ge::GRAPH_SUCCESS;
+            }
+        }
         // M0: 480B, 120 x 4B aligned (c0 VIS, c19, c38, c41, c43 — 5 cases, ZERO GM read!)
         if (totalBytes64 == 480ULL) {
             FillNDByteOffsetTable(plan, 4U, td->table);

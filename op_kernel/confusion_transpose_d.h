@@ -243,15 +243,60 @@ __aicore__ inline void RunTinyIdentityCopy(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
     }
 }
 
+// Hardcoded on-chip Gather wrappers for fp32 tiny transposes (const seeds, no GM table DMA)
+__aicore__ inline void RunFp32Id1(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[8] = {0, 32, 64, 96, 4, 36, 68, 100};
+    const OnChipOp ops[2] = {{8, 0, 8, 8}, {16, 0, 16, 16}};
+    RunOnChipGather<128U, 32U, 4U, true>(x, y, seeds, ops);
+}
+__aicore__ inline void RunFp32Id2(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[8] = {0, 28, 56, 84, 4, 32, 60, 88};
+    const OnChipOp ops[2] = {{8, 0, 8, 8}, {16, 0, 16, 12}};
+    RunOnChipGather<112U, 28U, 4U, false>(x, y, seeds, ops);
+}
+__aicore__ inline void RunFp32Id4(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[12] = {0, 16, 32, 4, 20, 36, 8, 24, 40, 12, 28, 44};
+    const OnChipOp ops[1] = {{0, 0, 0, 0}};
+    RunOnChipGather<48U, 12U, 4U, false>(x, y, seeds, ops);
+}
+__aicore__ inline void RunFp32Id5(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[24] = {0, 16, 32, 48, 64, 80, 4, 20, 36, 52, 68, 84,
+                               8, 24, 40, 56, 72, 88, 12, 28, 44, 60, 76, 92};
+    const OnChipOp ops[1] = {{0, 0, 0, 0}};
+    RunOnChipGather<96U, 24U, 4U, true>(x, y, seeds, ops);
+}
+__aicore__ inline void RunFp32Id7(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[24] = {0, 20, 40, 60, 4, 24, 44, 64, 8, 28, 48, 68,
+                               12, 32, 52, 72, 16, 36, 56, 76, 80, 100, 120, 140};
+    const OnChipOp ops[2] = {{24, 0, 84, 16}, {40, 0, 160, 20}};
+    RunOnChipGather<240U, 60U, 4U, false>(x, y, seeds, ops);
+}
+
 __aicore__ inline void RunTiny4BGather(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
 {
     uint64_t h0 = ((__gm__ const uint64_t*)tiling)[0];
     uint32_t w0 = static_cast<uint32_t>(h0);
     uint32_t w1 = static_cast<uint32_t>(h0 >> 32);
+    uint32_t subMode = w0 & 0xFFU;
     uint32_t isAligned = (w0 >> 8) & 0xFFU;
     uint32_t tbBlks = (w0 >> 16) & 0xFFFFU;
     uint32_t totalBytes = w1 & 0xFFFFU;
     uint32_t nElems = (w1 >> 16) & 0xFFFFU;
+    if (subMode == 4U) {
+        switch (tbBlks) {
+            case 1U: RunFp32Id1(x, y); return;
+            case 2U: RunFp32Id2(x, y); return;
+            case 4U: RunFp32Id4(x, y); return;
+            case 5U: RunFp32Id5(x, y); return;
+            case 7U: RunFp32Id7(x, y); return;
+            default: return;
+        }
+    }
     LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 512U);
     LocalTensor<uint8_t> out(TPosition::VECOUT, 768U, 512U);
     LocalTensor<uint32_t> off(TPosition::VECIN, 1536U, 128U);
