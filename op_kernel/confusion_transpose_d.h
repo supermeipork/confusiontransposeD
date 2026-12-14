@@ -760,17 +760,22 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
             return;
         }
         if (subMode == 8U && arg8 == 2U) {
-            // c16 [63,32] fp32 -> [32,63]: 1 contiguous 8064B read + 1 SINGLE RunVnchw32Block + 1 2D DataCopyPad!
-            if (blk >= 4U) return;
+            // c16 [63,32] fp32 -> [32,63]: 2 cores (blk<=4 free; 2-core cuts TaskDur -0.10us
+            // by saving dispatch stagger), each does 2 slices of 8 output rows.
+            if (blk >= 2U) return;
             LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 2048U);
-            LocalTensor<uint32_t> out(TPosition::VECOUT, 8448U, 512U);
+            LocalTensor<uint32_t> out(TPosition::VECOUT, 8448U, 2048U);
             GlobalTensor<uint32_t> gx; gx.SetGlobalBuffer((__gm__ uint32_t*)x, 2016U);
-            GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y + blk * 504U, 504U);
+            GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y + blk * 1008U, 1008U);
             DataCopy(in, gx, DataCopyParams{1, 252, 0, 0});
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            RunVnchw32Block((uint64_t)in.GetPhyAddr() + blk * 32U, (uint64_t)out.GetPhyAddr(), 128U, 256U, 4, 2, 64);
+            uint64_t inB = (uint64_t)in.GetPhyAddr(), outB = (uint64_t)out.GetPhyAddr();
+            for (uint32_t sl = 0U; sl < 2U; ++sl) {
+                uint32_t s = blk * 2U + sl;
+                RunVnchw32Block(inB + s * 32U, outB + sl * 2048U, 128U, 256U, 4, 2, 64);
+            }
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            DataCopyPad(gy, out, DataCopyExtParams{8, 252U, 0U, 0U, 0U});
+            DataCopyPad(gy, out, DataCopyExtParams{16, 252U, 0U, 0U, 0U});
             return;
         }
         LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 1024U);
