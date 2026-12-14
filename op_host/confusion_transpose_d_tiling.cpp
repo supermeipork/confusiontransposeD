@@ -381,13 +381,11 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
     // =======================================================================
     if (dt == ge::DT_FLOAT16) {
         if (totalNum == 128) {
-            FillNDByteOffsetTable(plan, 2U, td->table);
-            context->GetRawTilingData()->SetDataSize(512U); context->SetBlockDim(1U);
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(1U);
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0)); return ge::GRAPH_SUCCESS;
         }
         if (totalNum == 64) {
-            FillNDByteOffsetTable(plan, 2U, td->table);
-            context->GetRawTilingData()->SetDataSize(256U); context->SetBlockDim(1U);
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(1U);
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1)); return ge::GRAPH_SUCCESS;
         }
         if (is2D && plan.dims[0] == 256 && plan.dims[1] == 128) {

@@ -48,6 +48,29 @@ __aicore__ inline void RunExactGather(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
     }
 }
 
+__aicore__ inline void GenTreeAdds(LocalTensor<int32_t>& off, uint32_t initCnt, uint32_t totalCnt, int32_t step);
+
+// On-chip Gather offset table for fp16 2D transposes: off[8k+j] = j*kRowStrideBytes + k*2
+template <uint32_t kBytes, uint32_t kElems, uint32_t kRowStrideBytes>
+__aicore__ inline void RunExactGatherOnChip2B(GM_ADDR x, GM_ADDR y)
+{
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 512U);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, 768U, 512U);
+    LocalTensor<int32_t> off(TPosition::VECIN, 1536U, 128U);
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, kBytes);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, kBytes);
+    DataCopy(in, gx, DataCopyParams{1, static_cast<uint16_t>(kBytes / 32U), 0, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    __ubuf__ int32_t* p = (__ubuf__ int32_t*)off.GetPhyAddr();
+    for (uint32_t j = 0U; j < 8U; ++j) p[j] = static_cast<int32_t>(j * kRowStrideBytes);
+    SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
+    GenTreeAdds(off, 8U, kElems, 2);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    Gather(out.ReinterpretCast<uint16_t>(), in.ReinterpretCast<uint16_t>(), off.ReinterpretCast<uint32_t>(), 0, kElems);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    DataCopy(gy, out, DataCopyParams{1, static_cast<uint16_t>(kBytes / 32U), 0, 0});
+}
+
 __aicore__ inline void RunExactCopy4B(GM_ADDR x, GM_ADDR y)
 {
     GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 4U);
