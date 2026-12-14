@@ -218,17 +218,31 @@ __aicore__ inline void RunVnchw8Block(
 
 __aicore__ inline void RunC28Vnchw(GM_ADDR x, GM_ADDR y)
 {
+    // 4 cores (free blk<=4): each owns 16 output rows (16 input cols) via 2 b8 transData calls.
+    // ABBA msprof: vec 0.115->0.062, aiv 0.629->0.598 (-0.031).
     uint32_t blk = GetBlockIdx();
-    if (blk >= 2U) return;
+    if (blk >= 4U) return;
     LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 2048U);
-    LocalTensor<uint8_t> out(TPosition::VECOUT, 2304U, 1024U);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, 2304U, 512U);
     GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 2048U);
-    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y + blk * 1024U, 1024U);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y + blk * 512U, 512U);
     DataCopy(in, gx, DataCopyParams{1, 64, 0, 0});
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    RunVnchw8Block((uint64_t)in.GetPhyAddr() + blk * 32U, (uint64_t)out.GetPhyAddr(), 64U, 32U, 1, 0, 0);
+    uint64_t inB = (uint64_t)in.GetPhyAddr() + (blk >> 1U) * 32U;
+    uint64_t outB = (uint64_t)out.GetPhyAddr();
+    uint64_t srcLo[16], srcHi[16], dst[16];
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        srcLo[i] = inB + i * 64U;
+        srcHi[i] = inB + (i + 16U) * 64U;
+        dst[i] = outB + i * 32U;
+    }
+    TransDataTo5HDParams p;
+    p.repeatTimes = 1; p.dstRepStride = 0; p.srcRepStride = 0;
+    p.srcHighHalf = ((blk & 1U) != 0U);
+    p.dstHighHalf = false; TransDataTo5HD<uint8_t>(dst, srcLo, p);
+    p.dstHighHalf = true;  TransDataTo5HD<uint8_t>(dst, srcHi, p);
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-    DataCopy(gy, out, DataCopyParams{1, 32, 0, 0});
+    DataCopy(gy, out, DataCopyParams{1, 16, 0, 0});
 }
 
 // Half-block byte transpose: exactly calls 1+2 (highCols=false) or 3+4 (highCols=true) of RunVnchw8Block
