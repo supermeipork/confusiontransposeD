@@ -15,7 +15,7 @@
 
 #include <cstdint>
 
-constexpr uint32_t CTD_RAW_TABLE_MAX = 256U;
+constexpr uint32_t CTD_RAW_TABLE_MAX = 128U;
 constexpr uint32_t CTD_M5_HDR_U32 = 8U;
 constexpr uint32_t CTD_M5_HDR_BYTES = 32U;
 constexpr uint32_t CTD_M5_TABLE_MAX = 120U;
@@ -24,6 +24,6 @@ struct ConfusionTransposeDTilingData {
     uint32_t table[CTD_RAW_TABLE_MAX];
 };
 
-static_assert(sizeof(ConfusionTransposeDTilingData) == 1024U, "1024B TilingData (c18 table A/B)");
+static_assert(sizeof(ConfusionTransposeDTilingData) == 512U, "512B TilingData (c18 on-chip offsets; no 168-entry table)");
 
 #endif
