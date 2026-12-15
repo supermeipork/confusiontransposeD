@@ -80,9 +80,9 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     } else if constexpr (Tag::isBf16) {
         // bf16.o (~1.8 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExactGather<48U, 24U, 2U, false>(x, y, tiling);  // c2 VIS
+            NsConfusionTransposeD::RunBf16Id2(x, y);  // c2 VIS
         } else if constexpr (schMode == CTD_M1) {
-            NsConfusionTransposeD::RunExactGather<64U, 32U, 2U, true>(x, y, tiling);   // c12 HID
+            NsConfusionTransposeD::RunBf16Id12(x, y);   // c12 HID
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
         } else if constexpr (schMode == CTD_M5) {
@@ -124,7 +124,7 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     } else if constexpr (Tag::isUint16) {
         // uint16.o (~1.5 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExactGather<72U, 36U, 2U, false>(x, y, tiling);  // c8 HID
+            NsConfusionTransposeD::RunU16Id8(x, y);  // c8 HID
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
         } else if constexpr (schMode == CTD_M5) {

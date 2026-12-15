@@ -296,6 +296,31 @@ __aicore__ inline void RunFp32Id9(GM_ADDR x, GM_ADDR y)
     RunOnChipGather<420U, 105U, 4U, false>(x, y, seeds, ops);
 }
 
+__aicore__ inline void RunBf16Id2(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[24] = {0,6,12,18,24,30,36,42,2,8,14,20,26,32,38,44,4,10,16,22,28,34,40,46};
+    const OnChipOp ops[1] = {{0, 0, 0, 0}};
+    RunOnChipGather<48U, 24U, 2U, false>(x, y, seeds, ops);
+}
+__aicore__ inline void RunBf16Id12(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[32] = {0,16,32,48,2,18,34,50,4,20,36,52,6,22,38,54,8,24,40,56,10,26,42,58,12,28,44,60,14,30,46,62};
+    const OnChipOp ops[1] = {{0, 0, 0, 0}};
+    RunOnChipGather<64U, 32U, 2U, true>(x, y, seeds, ops);
+}
+__aicore__ inline void RunU16Id8(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[36] = {0,8,16,24,32,40,48,56,64,2,10,18,26,34,42,50,58,66,4,12,20,28,36,44,52,60,68,6,14,22,30,38,46,54,62,70};
+    const OnChipOp ops[1] = {{0, 0, 0, 0}};
+    RunOnChipGather<72U, 36U, 2U, false>(x, y, seeds, ops);
+}
+__aicore__ inline void RunFp32Id11(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[24] = {0,24,48,72,4,28,52,76,8,32,56,80,12,36,60,84,16,40,64,88,20,44,68,92};
+    const OnChipOp ops[1] = {{0, 0, 0, 0}};
+    RunOnChipGather<96U, 24U, 4U, true>(x, y, seeds, ops);
+}
+
 __aicore__ inline void RunTiny4BGather(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
 {
     uint64_t h0 = ((__gm__ const uint64_t*)tiling)[0];
@@ -315,6 +340,7 @@ __aicore__ inline void RunTiny4BGather(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
             case 7U: RunFp32Id7(x, y); return;
             case 8U: RunFp32Id8(x, y); return;
             case 9U: RunFp32Id9(x, y); return;
+            case 11U: RunFp32Id11(x, y); return;
             default: return;
         }
     }
