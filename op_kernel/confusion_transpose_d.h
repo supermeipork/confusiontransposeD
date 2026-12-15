@@ -557,16 +557,19 @@ __aicore__ inline void RunC33Vnchw(GM_ADDR x, GM_ADDR y)
     {
         uint64_t ws = kCs;
         tp[0] = ws; tp[1] = ws + kDs; tp[2] = ws + 2ULL * kDs; tp[3] = ws + 3ULL * kDs;
-        uint64_t wd = 2176ULL * kK + kCd;
-        tp[32] = wd; tp[33] = wd + kDd; tp[34] = wd + 2ULL * kDd; tp[35] = wd + 3ULL * kDd;
     }
     SetFlag<HardEvent::S_V>(EVENT_ID0); WaitFlag<HardEvent::S_V>(EVENT_ID0);
     #pragma unroll
     for (uint32_t q = 1U; q < 8U; ++q) {
         Adds<int16_t>(tabI16[q * 16U], tabI16[0U], static_cast<int16_t>(272U * q), 16);
-        Adds<int16_t>(tabI16[128U + q * 16U], tabI16[128U], static_cast<int16_t>(q), 16);
     }
-    PipeBarrier<PIPE_V>();
+    #pragma unroll
+    for (uint32_t q = 0U; q < 8U; ++q) {
+        uint64_t wd = static_cast<uint64_t>(2176U + q) * kK + kCd;
+        tp[32U + q * 4U + 0U] = wd; tp[32U + q * 4U + 1U] = wd + kDd;
+        tp[32U + q * 4U + 2U] = wd + 2ULL * kDd; tp[32U + q * 4U + 3U] = wd + 3ULL * kDd;
+    }
+    SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
     Duplicate<uint16_t>(maskLo, static_cast<uint16_t>(0x00FF), 128U);
     #pragma unroll
     for (uint32_t q = 0U; q < 8U; ++q) {
