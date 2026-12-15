@@ -811,11 +811,21 @@ __aicore__ inline void RunC33Vnchw(GM_ADDR x, GM_ADDR y)
         PipeBarrier<PIPE_V>();
         Cast<half, int16_t>(tmpH, tmpI, RoundMode::CAST_RINT, 32768);
         PipeBarrier<PIPE_V>();
-        Cast<uint8_t, half>(TrOut[bOff], tmpH, RoundMode::CAST_RINT, 32768);
-        event_t evm = (c == 0U) ? EVENT_ID2 : EVENT_ID3;
-        SetFlag<HardEvent::V_MTE3>(evm); WaitFlag<HardEvent::V_MTE3>(evm);
-        DataCopy(gy[bOff], TrOut[bOff], DataCopyParams{1, 1024, 0, 0});
-        if (c == 0U) PipeBarrier<PIPE_V>();
+        if (c == 0U) {
+            Cast<uint8_t, half>(TrOut[bOff], tmpH, RoundMode::CAST_RINT, 32768);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID2); WaitFlag<HardEvent::V_MTE3>(EVENT_ID2);
+            DataCopy(gy[bOff], TrOut[bOff], DataCopyParams{1, 1024, 0, 0});
+            PipeBarrier<PIPE_V>();
+        } else {
+            #pragma unroll
+            for (uint32_t k = 0U; k < 4U; ++k) {
+                uint32_t so = k * 8192U;
+                Cast<uint8_t, half>(TrOut[bOff + so], tmpH[so], RoundMode::CAST_RINT, 8192U);
+                event_t evm = (k & 1U) ? EVENT_ID3 : EVENT_ID2;
+                SetFlag<HardEvent::V_MTE3>(evm); WaitFlag<HardEvent::V_MTE3>(evm);
+                DataCopy(gy[bOff + so], TrOut[bOff + so], DataCopyParams{1, 256, 0, 0});
+            }
+        }
     }
 }
 
