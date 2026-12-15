@@ -1030,14 +1030,22 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
             if (blk >= 4U) return;
             LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 2048U);
             LocalTensor<uint32_t> out(TPosition::VECOUT, 8448U, 2048U);
+            LocalTensor<uint32_t> pat(TPosition::VECIN, 16640U, 32U);
             GlobalTensor<uint32_t> gx; gx.SetGlobalBuffer((__gm__ uint32_t*)x, 2016U);
             GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y + blk * 504U, 504U);
             DataCopy(in, gx, DataCopyParams{1, 252, 0, 0});
             SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
             uint64_t inB = (uint64_t)in.GetPhyAddr(), outB = (uint64_t)out.GetPhyAddr();
             RunVnchw32Block<true>(inB + blk * 32U, outB, 128U, 256U, 4, 2, 64);
+            PipeBarrier<PIPE_V>();
+            __ubuf__ uint32_t* p = (__ubuf__ uint32_t*)pat.GetPhyAddr();
+            p[0] = 0xFFFFFFFFU; p[1] = 0x7FFFFFFFU;
+            SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
+            uint64_t rsvdCnt = 0;
+            GatherMaskParams gmParams(1, 8, 8, 0);
+            GatherMask(in, out, pat, false, 0U, gmParams, rsvdCnt);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            DataCopyPad(gy, out, DataCopyExtParams{8, 252U, 0U, 0U, 0U});
+            DataCopy(gy, in, DataCopyParams{1, 63, 0, 0});
             return;
         }
         LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 1024U);
