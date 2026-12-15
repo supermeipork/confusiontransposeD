@@ -169,7 +169,10 @@ static inline ge::graphStatus EmitFallbackM5(
         td->table[CTD_M5_HDR_U32 + 8U + i] = static_cast<uint32_t>(inStrides[plan.perm[i]]);
     }
     context->GetRawTilingData()->SetDataSize(CTD_M5_HDR_BYTES + 16U * 4U);
-    context->SetBlockDim(1U);
+    uint32_t bd = 1U;
+    if (totalNum >= 2048) bd = 16U;
+    else if (totalNum >= 512) bd = 8U;
+    context->SetBlockDim(bd);
     context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
     return ge::GRAPH_SUCCESS;
 }

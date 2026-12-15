@@ -999,23 +999,221 @@ __aicore__ inline void RunLargeIdentity(GM_ADDR x, GM_ADDR y, uint32_t tb, uint3
 
 __aicore__ inline void RunColdFallback(GM_ADDR x, GM_ADDR y, GM_ADDR tiling, uint32_t rank)
 {
-    if (GetBlockIdx() != 0U) return;
+    const uint32_t blkIdx = GetBlockIdx();
+    const uint32_t blkNum = (GetBlockNum() > 0U) ? GetBlockNum() : 1U;
     __gm__ const uint32_t* hdr = (__gm__ const uint32_t*)tiling;
-    uint32_t nElems = hdr[3], el = hdr[4];
-    uint32_t outDims[8], mappedStrides[8], coords[8];
-    __gm__ const uint32_t* tbl = hdr + CTD_M5_HDR_U32;
-    for (uint32_t i = 0U; i < rank && i < 8U; ++i) {
-        outDims[i] = tbl[i]; mappedStrides[i] = tbl[8U + i]; coords[i] = 0U;
+    uint32_t totalBytes = hdr[2];
+    uint32_t totalNum = hdr[3];
+    uint32_t el = hdr[4];
+    if (rank == 0U || rank > 8U || totalNum == 0U) return;
+    if (totalNum == 1U) {
+        GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, el);
+        GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, el);
+        LocalTensor<uint8_t> tmp(TPosition::VECIN, 0U, 32U);
+        DataCopyExtParams ep{1, el, 0, 0, 0};
+        DataCopyPad(tmp, gx, ep, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        DataCopyPad(gy, tmp, ep);
+        return;
     }
-    __gm__ const uint8_t* gIn = (__gm__ const uint8_t*)x;
-    __gm__ uint8_t* gOut = (__gm__ uint8_t*)y;
-    for (uint32_t o = 0U; o < nElems; ++o) {
-        uint32_t inIdx = 0U;
-        for (uint32_t d = 0U; d < rank; ++d) inIdx += coords[d] * mappedStrides[d];
-        for (uint32_t b = 0U; b < el; ++b) gOut[o * el + b] = gIn[inIdx * el + b];
-        for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
-            coords[d]++; if (coords[d] < outDims[d]) break; coords[d] = 0U;
+    uint32_t dims[8], strides[8];
+    for (uint32_t i = 0U; i < rank && i < 8U; ++i) {
+        dims[i] = hdr[CTD_M5_HDR_U32 + i];
+        strides[i] = hdr[CTD_M5_HDR_U32 + 8U + i];
+    }
+    uint32_t levelLen[8], levelStep[8];
+    for (uint32_t i = 0U; i < 8U; ++i) { levelLen[i] = 1U; levelStep[i] = 0U; }
+    uint32_t levelNum = 0U;
+    uint32_t innerLen = 1U, innerStep = 1U;
+    {
+        uint32_t curLen = 1U, curStep = 1U;
+        bool started = false;
+        for (int t = static_cast<int>(rank) - 1; t >= 0; --t) {
+            if (dims[t] == 1U) continue;
+            if (!started) { curLen = dims[t]; curStep = strides[t]; started = true; continue; }
+            if (strides[t] == curStep * curLen) { curLen *= dims[t]; continue; }
+            levelLen[levelNum] = curLen; levelStep[levelNum] = curStep; ++levelNum;
+            curLen = dims[t]; curStep = strides[t];
         }
+        if (started) { levelLen[levelNum] = curLen; levelStep[levelNum] = curStep; ++levelNum; }
+        innerLen = levelLen[0]; innerStep = levelStep[0];
+    }
+    const bool tileFast = (innerStep > 1U) && (levelNum >= 2U) && (levelStep[1] == 1U);
+    const bool batchFast = (innerStep == 1U) && (levelNum >= 2U) && (levelLen[1] >= 2U) &&
+                           (levelStep[1] > innerLen) && ((totalNum % (innerLen * levelLen[1])) == 0U);
+    if (!tileFast && !batchFast) {
+        if (blkIdx != 0U) return;
+        __gm__ const uint32_t* tbl = hdr + CTD_M5_HDR_U32;
+        uint32_t outDims[8], mappedStrides[8], coords[8];
+        for (uint32_t i = 0U; i < rank && i < 8U; ++i) {
+            outDims[i] = tbl[i]; mappedStrides[i] = tbl[8U + i]; coords[i] = 0U;
+        }
+        __gm__ const uint8_t* gIn = (__gm__ const uint8_t*)x;
+        __gm__ uint8_t* gOut = (__gm__ uint8_t*)y;
+        for (uint32_t o = 0U; o < totalNum; ++o) {
+            uint32_t inIdx = 0U;
+            for (uint32_t d = 0U; d < rank; ++d) inIdx += coords[d] * mappedStrides[d];
+            for (uint32_t b = 0U; b < el; ++b) gOut[o * el + b] = gIn[inIdx * el + b];
+            for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
+                coords[d]++; if (coords[d] < outDims[d]) break; coords[d] = 0U;
+            }
+        }
+        return;
+    }
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, totalBytes);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, totalBytes);
+    constexpr uint32_t kUbTileBytes = 98304U;
+    constexpr uint32_t kUbOutBytes = 65536U;
+    LocalTensor<uint8_t> tileAll(TPosition::VECIN, 0U, kUbTileBytes);
+    LocalTensor<uint8_t> outAll(TPosition::VECOUT, kUbTileBytes, kUbOutBytes);
+    const uint32_t totalRows = totalNum / innerLen;
+    if (tileFast) {
+        if (innerLen == 0U || ((innerLen * ((el + 31U) & ~31U)) > kUbTileBytes) || (innerLen * el > kUbOutBytes)) {
+            if (blkIdx != 0U) return;
+            __gm__ const uint32_t* tbl = hdr + CTD_M5_HDR_U32;
+            uint32_t outDims[8], mappedStrides[8], coords[8];
+            for (uint32_t i = 0U; i < rank && i < 8U; ++i) {
+                outDims[i] = tbl[i]; mappedStrides[i] = tbl[8U + i]; coords[i] = 0U;
+            }
+            __gm__ const uint8_t* gIn = (__gm__ const uint8_t*)x;
+            __gm__ uint8_t* gOut = (__gm__ uint8_t*)y;
+            for (uint32_t o = 0U; o < totalNum; ++o) {
+                uint32_t inIdx = 0U;
+                for (uint32_t d = 0U; d < rank; ++d) inIdx += coords[d] * mappedStrides[d];
+                for (uint32_t b = 0U; b < el; ++b) gOut[o * el + b] = gIn[inIdx * el + b];
+                for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
+                    coords[d]++; if (coords[d] < outDims[d]) break; coords[d] = 0U;
+                }
+            }
+            return;
+        }
+        uint32_t rowBegin = (totalRows * blkIdx) / blkNum;
+        uint32_t rowEnd = (totalRows * (blkIdx + 1U)) / blkNum;
+        for (uint32_t r = rowBegin; r < rowEnd; ) {
+            uint32_t idx1 = (levelNum >= 2U) ? (r % levelLen[1]) : 0U;
+            uint32_t run1 = (levelNum >= 2U) ? (levelLen[1] - idx1) : totalRows;
+            uint32_t rows = (innerStep < run1) ? innerStep : run1;
+            if (rows > rowEnd - r) rows = rowEnd - r;
+            // shrink until buffers fit fixed regions (row bytes aligned to 32B blocks)
+            while (rows > 1U) {
+                uint32_t slotB = (rows * el + 31U) & ~31U;
+                uint32_t tileB = innerLen * slotB;
+                uint32_t outB = (rows * innerLen * el + 31U) & ~31U;
+                if (tileB <= kUbTileBytes && outB <= kUbOutBytes) break;
+                rows -= 1U;
+            }
+            uint32_t slotB = (rows * el + 31U) & ~31U;
+            uint32_t base = 0U;
+            {
+                uint32_t tmp = r;
+                for (uint32_t j = 1U; j < levelNum; ++j) {
+                    uint32_t len = levelLen[j];
+                    if (len == 0U) break;
+                    uint32_t idx = tmp % len;
+                    tmp /= len;
+                    base += idx * levelStep[j];
+                }
+            }
+            uint32_t srcByte = base * el;
+            uint32_t gapBytes = (innerStep - rows) * el;
+            DataCopyExtParams inEp{static_cast<uint16_t>(innerLen), rows * el, gapBytes, 0U, 0U};
+            DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
+            DataCopyPad(tileAll, gx[srcByte], inEp, pad);
+            SetFlag<HardEvent::MTE2_S>(EVENT_ID0); WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+            const __ubuf__ uint8_t* pIn = (const __ubuf__ uint8_t*)tileAll.GetPhyAddr();
+            __ubuf__ uint8_t* pOut = (__ubuf__ uint8_t*)outAll.GetPhyAddr();
+            if (el == 4U) {
+                const __ubuf__ uint32_t* s = (const __ubuf__ uint32_t*)pIn;
+                __ubuf__ uint32_t* d = (__ubuf__ uint32_t*)pOut;
+                uint32_t slotE = slotB >> 2U;
+                #pragma unroll 1
+                for (uint32_t q = 0U; q < rows; ++q)
+                    #pragma unroll 1
+                    for (uint32_t p = 0U; p < innerLen; ++p)
+                        d[q * innerLen + p] = s[p * slotE + q];
+            } else if (el == 2U) {
+                const __ubuf__ uint16_t* s = (const __ubuf__ uint16_t*)pIn;
+                __ubuf__ uint16_t* d = (__ubuf__ uint16_t*)pOut;
+                uint32_t slotE = slotB >> 1U;
+                #pragma unroll 1
+                for (uint32_t q = 0U; q < rows; ++q)
+                    #pragma unroll 1
+                    for (uint32_t p = 0U; p < innerLen; ++p)
+                        d[q * innerLen + p] = s[p * slotE + q];
+            } else if (el == 1U) {
+                #pragma unroll 1
+                for (uint32_t q = 0U; q < rows; ++q)
+                    #pragma unroll 1
+                    for (uint32_t p = 0U; p < innerLen; ++p)
+                        pOut[q * innerLen + p] = pIn[p * slotB + q];
+            } else {
+                const __ubuf__ uint64_t* s = (const __ubuf__ uint64_t*)pIn;
+                __ubuf__ uint64_t* d = (__ubuf__ uint64_t*)pOut;
+                uint32_t slotE = slotB >> 3U;
+                #pragma unroll 1
+                for (uint32_t q = 0U; q < rows; ++q)
+                    #pragma unroll 1
+                    for (uint32_t p = 0U; p < innerLen; ++p)
+                        d[q * innerLen + p] = s[p * slotE + q];
+            }
+            SetFlag<HardEvent::S_MTE3>(EVENT_ID0); WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+            DataCopyExtParams outEp{1U, rows * innerLen * el, 0U, 0U, 0U};
+            DataCopyPad(gy[r * innerLen * el], outAll, outEp);
+            SetFlag<HardEvent::MTE3_S>(EVENT_ID0); WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+            r += rows;
+        }
+        return;
+    }
+    // batchFast
+    uint32_t rowSlotB = (innerLen * el + 31U) & ~31U;
+    if (rowSlotB == 0U || rowSlotB > kUbTileBytes) {
+        if (blkIdx != 0U) return;
+        __gm__ const uint32_t* tbl = hdr + CTD_M5_HDR_U32;
+        uint32_t outDims[8], mappedStrides[8], coords[8];
+        for (uint32_t i = 0U; i < rank && i < 8U; ++i) {
+            outDims[i] = tbl[i]; mappedStrides[i] = tbl[8U + i]; coords[i] = 0U;
+        }
+        __gm__ const uint8_t* gIn = (__gm__ const uint8_t*)x;
+        __gm__ uint8_t* gOut = (__gm__ uint8_t*)y;
+        for (uint32_t o = 0U; o < totalNum; ++o) {
+            uint32_t inIdx = 0U;
+            for (uint32_t d = 0U; d < rank; ++d) inIdx += coords[d] * mappedStrides[d];
+            for (uint32_t b = 0U; b < el; ++b) gOut[o * el + b] = gIn[inIdx * el + b];
+            for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
+                coords[d]++; if (coords[d] < outDims[d]) break; coords[d] = 0U;
+            }
+        }
+        return;
+    }
+    uint32_t ubRows = kUbTileBytes / rowSlotB;
+    if (ubRows < 1U) ubRows = 1U;
+    uint32_t rowBegin = (totalRows * blkIdx) / blkNum;
+    uint32_t rowEnd = (totalRows * (blkIdx + 1U)) / blkNum;
+    for (uint32_t r = rowBegin; r < rowEnd; ) {
+        uint32_t idx1 = r % levelLen[1];
+        uint32_t run1 = levelLen[1] - idx1;
+        uint32_t rows = (run1 < ubRows) ? run1 : ubRows;
+        if (rows > rowEnd - r) rows = rowEnd - r;
+        uint32_t base = 0U;
+        {
+            uint32_t tmp = r;
+            for (uint32_t j = 1U; j < levelNum; ++j) {
+                uint32_t len = levelLen[j];
+                if (len == 0U) break;
+                uint32_t idx = tmp % len;
+                tmp /= len;
+                base += idx * levelStep[j];
+            }
+        }
+        uint32_t gapBytes = (levelStep[1] - innerLen) * el;
+        DataCopyExtParams inEp{static_cast<uint16_t>(rows), innerLen * el, gapBytes, 0U, 0U};
+        DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
+        DataCopyPad(tileAll, gx[base * el], inEp, pad);
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        DataCopyExtParams outEp{static_cast<uint16_t>(rows), innerLen * el, 0U, 0U, 0U};
+        DataCopyPad(gy[r * innerLen * el], tileAll, outEp);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0); WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        r += rows;
     }
 }
 
