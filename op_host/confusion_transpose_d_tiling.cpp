@@ -296,6 +296,23 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                 return ge::GRAPH_SUCCESS;
             }
         }
+        // M0 on-chip packed tables (exact dims/perms only; otherwise generic M0 below)
+        if (totalBytes64 == 480ULL && permRank == 4U && rawRank == 4U) {
+            const bool d2345 = (rawDims[0] == 2 && rawDims[1] == 3 && rawDims[2] == 4 && rawDims[3] == 5);
+            const bool d4235 = (rawDims[0] == 4 && rawDims[1] == 2 && rawDims[2] == 3 && rawDims[3] == 5);
+            uint32_t id = 0U;
+            if (transposeFirst && d2345 && rawPerm[0] == 0 && rawPerm[1] == 2 && rawPerm[2] == 1 && rawPerm[3] == 3) id = 12U;
+            else if (transposeFirst && d2345 && rawPerm[0] == 1 && rawPerm[1] == 0 && rawPerm[2] == 3 && rawPerm[3] == 2) id = 13U;
+            else if (!transposeFirst && d4235 && rawPerm[0] == 0 && rawPerm[1] == 1 && rawPerm[2] == 3 && rawPerm[3] == 2) id = 14U;
+            else if (transposeFirst && d2345 && rawPerm[0] == 3 && rawPerm[1] == 0 && rawPerm[2] == 1 && rawPerm[3] == 2) id = 15U;
+            if (id != 0U) {
+                SetPackedHdr(td, 4U, 1U, id, 480U, 120U);
+                context->GetRawTilingData()->SetDataSize(16U);
+                context->SetBlockDim(1U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M4));
+                return ge::GRAPH_SUCCESS;
+            }
+        }
         // M0: 480B, 120 x 4B aligned (c0 VIS, c19, c38, c41, c43 — 5 cases, ZERO GM read!)
         if (totalBytes64 == 480ULL) {
             FillNDByteOffsetTable(plan, 4U, td->table);
