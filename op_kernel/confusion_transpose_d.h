@@ -860,12 +860,21 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
         }
         SetFlag<HardEvent::S_V>(EVENT_ID0); WaitFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        DataCopyParams cw8{8, 16, 2, 0};
+        Vnchw32OneVld(tp + 16U, tp, 8, 2, 80);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
         #pragma unroll
-        for (uint32_t cs = 0U; cs < 4U; ++cs) {
+        for (uint32_t cs = 1U; cs < 4U; ++cs) {
             Vnchw32OneVld(tp + 16U + cs * 4U, tp + cs * 4U, 8, 2, 80);
+            event_t es = (cs & 1U) ? EVENT_ID3 : EVENT_ID2;
+            event_t ew = ((cs - 1U) & 1U) ? EVENT_ID3 : EVENT_ID2;
+            SetFlag<HardEvent::V_MTE3>(es);
+            WaitFlag<HardEvent::V_MTE3>(ew);
+            uint32_t pc = cs - 1U;
+            DataCopy(gy[pc * 1024U], out[pc * 1152U], cw8);
         }
-        SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        DataCopy(gy, out, DataCopyParams{32, 16, 2, 0});
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID3);
+        DataCopy(gy[3072U], out[3456U], cw8);
         return;
     }
 
