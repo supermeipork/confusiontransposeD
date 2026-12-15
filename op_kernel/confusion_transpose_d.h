@@ -777,6 +777,19 @@ __aicore__ inline void RunGeneric1BOrFallback(GM_ADDR x, GM_ADDR y, GM_ADDR tili
 // ---------------------------------------------------------------------------
 // ULTRA-COMPACT fp32-ONLY Binary-Tree Adds Engine (~3.5 KB total, replaces 44 Adds!)
 // ---------------------------------------------------------------------------
+__aicore__ inline void Vnchw32OneVld(
+    __ubuf__ uint64_t* dstTab, __ubuf__ uint64_t* srcTab,
+    uint8_t repTimes, uint16_t dstRep, uint16_t srcRep)
+{
+    TransDataTo5HDParams p;
+    p.repeatTimes = repTimes;
+    p.dstRepStride = dstRep;
+    p.srcRepStride = srcRep;
+    p.dstHighHalf = false;
+    p.srcHighHalf = false;
+    TransDataTo5HDVldVaRegImpl<uint32_t>(dstTab, srcTab, p);
+}
+
 __aicore__ inline void RunVnchw32Block(
     uint64_t inBase, uint64_t outBase,
     uint32_t inRowBytes, uint32_t outRowBytes,
@@ -817,17 +830,39 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
     // subMode 7: c29 [128, 128] fp32 -> 4c NATIVE TransDataTo5HD<uint32_t> (ZERO Gather, ZERO GenTree!)
     if (subMode == 7U) {
         if (blk >= 4U) return;
-        // Output UB row pitch 576B (512 + 64): the 16 b32 dst ptrs (c*P, c*P+32, c=0..7) become
-        // all distinct mod 512 (no UB bank conflict). ABBA msprof: aiv -0.116us, vec 0.248->0.130.
         LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 5120U);
         LocalTensor<uint32_t> out(TPosition::VECOUT, 20736U, 4608U);
+        LocalTensor<uint64_t> tab(TPosition::VECIN, 39168U, 32U);
         GlobalTensor<uint32_t> gx; gx.SetGlobalBuffer((__gm__ uint32_t*)x + blk * 32U, 16384U);
         GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y + blk * 4096U, 4096U);
         DataCopy(in, gx, DataCopyParams{128, 4, 12, 1});
-        SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        uint64_t ib = (uint64_t)in.GetPhyAddr(), ob = (uint64_t)out.GetPhyAddr();
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        const uint32_t inB32 = static_cast<uint32_t>(((uint64_t)in.GetPhyAddr() >> 5U) & 0x1FFFU);
+        const uint32_t outB32 = static_cast<uint32_t>(((uint64_t)out.GetPhyAddr() >> 5U) & 0x1FFFU);
+        __ubuf__ uint64_t* tp = (__ubuf__ uint64_t*)tab.GetPhyAddr();
+        constexpr uint64_t kK = 0x0001000100010001ULL;
+        constexpr uint64_t kCs = 0x000F000A00050000ULL;   // src fields [0,5,10,15]
+        constexpr uint64_t kDs = 0x0014001400140014ULL;   // +20 per word
+        constexpr uint64_t kCd = 0x0013001200010000ULL;   // dst fields [0,1,18,19]
+        constexpr uint64_t kDd = 0x0024002400240024ULL;   // +36 per word
+        #pragma unroll
         for (uint32_t cs = 0U; cs < 4U; ++cs) {
-            RunVnchw32Block(ib + cs * 32U, ob + cs * 4608U, 160U, 576U, 8, 2, 80);
+            uint64_t ws = static_cast<uint64_t>(inB32 + cs) * kK + kCs;
+            tp[cs * 4U + 0U] = ws;
+            tp[cs * 4U + 1U] = ws + kDs;
+            tp[cs * 4U + 2U] = ws + 2ULL * kDs;
+            tp[cs * 4U + 3U] = ws + 3ULL * kDs;
+            uint64_t wd = static_cast<uint64_t>(outB32 + cs * 144U) * kK + kCd;
+            tp[16U + cs * 4U + 0U] = wd;
+            tp[16U + cs * 4U + 1U] = wd + kDd;
+            tp[16U + cs * 4U + 2U] = wd + 2ULL * kDd;
+            tp[16U + cs * 4U + 3U] = wd + 3ULL * kDd;
+        }
+        SetFlag<HardEvent::S_V>(EVENT_ID0); WaitFlag<HardEvent::S_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        #pragma unroll
+        for (uint32_t cs = 0U; cs < 4U; ++cs) {
+            Vnchw32OneVld(tp + 16U + cs * 4U, tp + cs * 4U, 8, 2, 80);
         }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         DataCopy(gy, out, DataCopyParams{32, 16, 2, 0});
