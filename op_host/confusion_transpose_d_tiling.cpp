@@ -354,7 +354,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
             }
             if (R == 63U && C == 32U) {
                 SetPackedHdr(td, 8U, 2U, 0U, 0U, 0U);
-                context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(2U);
+                context->GetRawTilingData()->SetDataSize(32U); context->SetBlockDim(4U);
                 context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5)); return ge::GRAPH_SUCCESS;
             }
             if (R == 1008U && C == 4U) {
