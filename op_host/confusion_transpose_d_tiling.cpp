@@ -296,21 +296,6 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                 return ge::GRAPH_SUCCESS;
             }
         }
-        // M0 on-chip packed tables (c0/c38, c19, c41, c43): no table GM DMA
-        if (totalBytes64 == 480ULL && permRank == 4U) {
-            uint32_t id = 0U;
-            if (transposeFirst && rawPerm[0] == 0 && rawPerm[1] == 2 && rawPerm[2] == 1 && rawPerm[3] == 3) id = 12U;
-            else if (transposeFirst && rawPerm[0] == 1 && rawPerm[1] == 0 && rawPerm[2] == 3 && rawPerm[3] == 2) id = 13U;
-            else if (!transposeFirst && rawPerm[0] == 0 && rawPerm[1] == 1 && rawPerm[2] == 3 && rawPerm[3] == 2) id = 14U;
-            else if (transposeFirst && rawPerm[0] == 3 && rawPerm[1] == 0 && rawPerm[2] == 1 && rawPerm[3] == 2) id = 15U;
-            if (id != 0U) {
-                SetPackedHdr(td, 4U, 1U, id, 480U, 120U);
-                context->GetRawTilingData()->SetDataSize(16U);
-                context->SetBlockDim(1U);
-                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M4));
-                return ge::GRAPH_SUCCESS;
-            }
-        }
         // M0: 480B, 120 x 4B aligned (c0 VIS, c19, c38, c41, c43 — 5 cases, ZERO GM read!)
         if (totalBytes64 == 480ULL) {
             FillNDByteOffsetTable(plan, 4U, td->table);
