@@ -428,10 +428,25 @@ __aicore__ inline void RunFp32Id1(GM_ADDR x, GM_ADDR y)
 }
 __aicore__ inline void RunFp32Id2(GM_ADDR x, GM_ADDR y)
 {
-    const int32_t seeds[8] = {0, 28, 56, 84, 4, 32, 60, 88};
-    const OnChipOp ops[2] = {{8, 0, 8, 8}, {16, 0, 16, 12}};
-    RunOnChipGather<112U, 28U, 4U, false>(x, y, seeds, ops);
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 512U);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, 768U, 512U);
+    LocalTensor<uint32_t> off(TPosition::VECIN, 1536U, 128U);
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 112U);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, 112U);
+    DataCopyExtParams ep{1, 112U, 0, 0, 0};
+    DataCopyPad(in, gx, ep, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    const uint64_t vals[14] = {0x0000001c00000000ULL,0x0000005400000038ULL,0x0000002000000004ULL,0x000000580000003cULL,0x0000002400000008ULL,0x0000005c00000040ULL,0x000000280000000cULL,0x0000006000000044ULL,0x0000002c00000010ULL,0x0000006400000048ULL,0x0000003000000014ULL,0x000000680000004cULL,0x0000003400000018ULL,0x0000006c00000050ULL};
+    __ubuf__ uint64_t* p = (__ubuf__ uint64_t*)off.GetPhyAddr();
+    #pragma unroll
+    for (uint32_t i = 0U; i < 14U; ++i) p[i] = vals[i];
+    SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    Gather(out.ReinterpretCast<uint32_t>(), in.ReinterpretCast<uint32_t>(), off, 0, 28U);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    DataCopyPad(gy, out, ep);
 }
+
 __aicore__ inline void RunFp32Id4(GM_ADDR x, GM_ADDR y)
 {
     const int32_t seeds[12] = {0, 16, 32, 4, 20, 36, 8, 24, 40, 12, 28, 44};
