@@ -279,6 +279,12 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                 else if (R == 6U && C == 4U) id = 5U;
             } else if (isBatch2D && plan.dims[0] == 3 && plan.dims[1] == 4 && plan.dims[2] == 5) {
                 id = 7U;
+            } else if (plan.rank == 3U && plan.dims[0] == 2 && plan.dims[1] == 3 && plan.dims[2] == 8 &&
+                       plan.perm[0] == 1 && plan.perm[1] == 0 && plan.perm[2] == 2) {
+                id = 8U;
+            } else if (plan.rank == 3U && plan.dims[0] == 3 && plan.dims[1] == 7 && plan.dims[2] == 5 &&
+                       plan.perm[0] == 0 && plan.perm[1] == 2 && plan.perm[2] == 1) {
+                id = 9U;
             }
             if (id != 0U) {
                 const uint32_t aligned = (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U;

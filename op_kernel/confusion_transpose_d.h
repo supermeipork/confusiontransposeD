@@ -94,7 +94,9 @@ __aicore__ inline void RunOnChipGather(GM_ADDR x, GM_ADDR y,
     SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
     #pragma unroll
     for (uint32_t k = 0; k < kNOps; ++k) {
-        Adds(off[ops[k].dst], off[ops[k].src], ops[k].add, static_cast<int32_t>(ops[k].cnt));
+        if (ops[k].cnt > 0U) {
+            Adds(off[ops[k].dst], off[ops[k].src], ops[k].add, static_cast<int32_t>(ops[k].cnt));
+        }
     }
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
     if constexpr (kElem == 2U) {
@@ -277,6 +279,23 @@ __aicore__ inline void RunFp32Id7(GM_ADDR x, GM_ADDR y)
     RunOnChipGather<240U, 60U, 4U, false>(x, y, seeds, ops);
 }
 
+__aicore__ inline void RunFp32Id8(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[48] = {
+        0,4,8,12,16,20,24,28, 96,100,104,108,112,116,120,124,
+        32,36,40,44,48,52,56,60, 128,132,136,140,144,148,152,156,
+        64,68,72,76,80,84,88,92, 160,164,168,172,176,180,184,188};
+    const OnChipOp ops[1] = {{0, 0, 0, 0}};
+    RunOnChipGather<192U, 48U, 4U, true>(x, y, seeds, ops);
+}
+
+__aicore__ inline void RunFp32Id9(GM_ADDR x, GM_ADDR y)
+{
+    const int32_t seeds[105] = {0,20,40,60,80,100,120,4,24,44,64,84,104,124,8,28,48,68,88,108,128,12,32,52,72,92,112,132,16,36,56,76,96,116,136,140,160,180,200,220,240,260,144,164,184,204,224,244,264,148,168,188,208,228,248,268,152,172,192,212,232,252,272,156,176,196,216,236,256,276,280,300,320,340,360,380,400,284,304,324,344,364,384,404,288,308,328,348,368,388,408,292,312,332,352,372,392,412,296,316,336,356,376,396,416};
+    const OnChipOp ops[1] = {{0, 0, 0, 0}};
+    RunOnChipGather<420U, 105U, 4U, false>(x, y, seeds, ops);
+}
+
 __aicore__ inline void RunTiny4BGather(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
 {
     uint64_t h0 = ((__gm__ const uint64_t*)tiling)[0];
@@ -294,6 +313,8 @@ __aicore__ inline void RunTiny4BGather(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
             case 4U: RunFp32Id4(x, y); return;
             case 5U: RunFp32Id5(x, y); return;
             case 7U: RunFp32Id7(x, y); return;
+            case 8U: RunFp32Id8(x, y); return;
+            case 9U: RunFp32Id9(x, y); return;
             default: return;
         }
     }
