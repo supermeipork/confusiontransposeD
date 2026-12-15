@@ -115,7 +115,7 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     } else if constexpr (Tag::isInt16) {
         // int16.o (~1.5 KB total!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunC4OnChip(x, y);                                   // c4 VIS on-chip
+            NsConfusionTransposeD::RunC4HardTmp(x, y);
         } else if constexpr (schMode == CTD_M4) {
             NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
         } else if constexpr (schMode == CTD_M5) {

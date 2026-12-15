@@ -164,6 +164,27 @@ __aicore__ inline void RunOnChipGather(GM_ADDR x, GM_ADDR y,
 }
 
 // ---- per-case on-chip gather wrappers (A/B variants; fixed shapes) ----
+__aicore__ inline void RunC4HardTmp(GM_ADDR x, GM_ADDR y)
+{
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 128U);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, 256U, 128U);
+    LocalTensor<uint32_t> off(TPosition::VECIN, 512U, 64U);
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 70U);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, 70U);
+    DataCopyExtParams ep{1, 70U, 0, 0, 0};
+    DataCopyPad(in, gx, ep, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    const uint64_t vals[18] = {0x0000000a00000000ULL,0x0000001e00000014ULL,0x0000003200000028ULL,0x000000020000003cULL,0x000000160000000cULL,0x0000002a00000020ULL,0x0000003e00000034ULL,0x0000000e00000004ULL,0x0000002200000018ULL,0x000000360000002cULL,0x0000000600000040ULL,0x0000001a00000010ULL,0x0000002e00000024ULL,0x0000004200000038ULL,0x0000001200000008ULL,0x000000260000001cULL,0x0000003a00000030ULL,0x0000000000000044ULL};
+    __ubuf__ uint64_t* p = (__ubuf__ uint64_t*)off.GetPhyAddr();
+    #pragma unroll
+    for (uint32_t i = 0U; i < 18U; ++i) p[i] = vals[i];
+    SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    Gather(out.ReinterpretCast<uint16_t>(), in.ReinterpretCast<uint16_t>(), off, 0U, 35U);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    DataCopyPad(gy, out, ep);
+}
+
 __aicore__ inline void RunC4OnChip(GM_ADDR x, GM_ADDR y)
 {
     const int32_t seeds[32] = {0,10,20,30,40,50,60,2, 12,22,32,42,52,62,4,14, 24,34,44,54,64,6,16,26,
