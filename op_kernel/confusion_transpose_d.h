@@ -345,17 +345,44 @@ __aicore__ inline void RunVnchw8Block(
     p.dstHighHalf = true;  p.srcHighHalf = true;  TransDataTo5HD<uint8_t>(dst, src, p);
 }
 
+__aicore__ inline void Vnchw8OneVld(
+    __ubuf__ uint64_t* dstTab, __ubuf__ uint64_t* srcTab,
+    uint8_t repTimes, uint16_t dstRep, uint16_t srcRep,
+    bool dstHi, bool srcHi);
+
 __aicore__ inline void RunC28Vnchw(GM_ADDR x, GM_ADDR y)
 {
     uint32_t blk = GetBlockIdx();
     if (blk >= 2U) return;
     LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 2048U);
     LocalTensor<uint8_t> out(TPosition::VECOUT, 2304U, 1024U);
+    LocalTensor<uint64_t> tab(TPosition::VECIN, 3328U, 16U);
     GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 2048U);
     GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y + blk * 1024U, 1024U);
     DataCopy(in, gx, DataCopyParams{1, 64, 0, 0});
-    SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-    RunVnchw8Block((uint64_t)in.GetPhyAddr() + blk * 32U, (uint64_t)out.GetPhyAddr(), 64U, 32U, 1, 0, 0);
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    const uint32_t inB32 = static_cast<uint32_t>(((uint64_t)in.GetPhyAddr() >> 5U) & 0x1FFFU) + blk;
+    const uint32_t outB32 = static_cast<uint32_t>(((uint64_t)out.GetPhyAddr() >> 5U) & 0x1FFFU);
+    __ubuf__ uint64_t* tp = (__ubuf__ uint64_t*)tab.GetPhyAddr();
+    constexpr uint64_t kK = 0x0001000100010001ULL;
+    constexpr uint64_t kCd = 0x0003000200010000ULL;
+    constexpr uint64_t kDd = 0x0004000400040004ULL;
+    constexpr uint64_t kCs = 0x0006000400020000ULL;
+    constexpr uint64_t kDs = 0x0008000800080008ULL;
+    uint64_t d = static_cast<uint64_t>(outB32) * kK + kCd;
+    tp[0] = d; tp[1] = d + kDd; tp[2] = d + 2ULL * kDd; tp[3] = d + 3ULL * kDd;
+    uint64_t dh = d + 0x0010001000100010ULL;
+    tp[4] = dh; tp[5] = dh + kDd; tp[6] = dh + 2ULL * kDd; tp[7] = dh + 3ULL * kDd;
+    uint64_t s = static_cast<uint64_t>(inB32) * kK + kCs;
+    tp[8] = s; tp[9] = s + kDs; tp[10] = s + 2ULL * kDs; tp[11] = s + 3ULL * kDs;
+    uint64_t sh = s + 0x0020002000200020ULL;
+    tp[12] = sh; tp[13] = sh + kDs; tp[14] = sh + 2ULL * kDs; tp[15] = sh + 3ULL * kDs;
+    SetFlag<HardEvent::S_V>(EVENT_ID0); WaitFlag<HardEvent::S_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    Vnchw8OneVld(tp + 0U, tp + 8U,  1, 0, 0, false, false);
+    Vnchw8OneVld(tp + 0U, tp + 12U, 1, 0, 0, true,  false);
+    Vnchw8OneVld(tp + 4U, tp + 8U,  1, 0, 0, false, true );
+    Vnchw8OneVld(tp + 4U, tp + 12U, 1, 0, 0, true,  true );
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
     DataCopy(gy, out, DataCopyParams{1, 32, 0, 0});
 }
