@@ -951,9 +951,10 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
             for (uint32_t sl = 0U; sl < 2U; ++sl) {
                 uint32_t s = blk * 2U + sl;
                 RunVnchw32Block(inB + s * 32U, outB + sl * 2048U, 128U, 256U, 4, 2, 64);
+                event_t ev = (sl == 0U) ? EVENT_ID0 : EVENT_ID1;
+                SetFlag<HardEvent::V_MTE3>(ev); WaitFlag<HardEvent::V_MTE3>(ev);
+                DataCopyPad(gy[sl * 504U], out[sl * 512U], DataCopyExtParams{8, 252U, 0U, 0U, 0U});
             }
-            SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-            DataCopyPad(gy, out, DataCopyExtParams{16, 252U, 0U, 0U, 0U});
             return;
         }
         LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 1024U);
