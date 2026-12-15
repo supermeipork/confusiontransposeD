@@ -1012,22 +1012,17 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
     // subMode 8 (c15, c17, c16, c26) & subMode 9 (c18, c20) unified compact Binary-Tree Adds!
     if (subMode == 8U || subMode == 9U) {
         if (subMode == 8U && arg8 == 3U) {
-            // c26 [1008,4] fp32 -> [4,1008]: 4 FREE cores (blk<=4), exact 32B-aligned 4032B DataCopy write!
+            // c26 [1008,4] fp32 -> [4,1008]: 4 cores, GatherMask pattern 3+blk extracts column blk
             if (blk >= 4U) return;
             LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 4096U);
             LocalTensor<uint32_t> out(TPosition::VECOUT, 16640U, 1024U);
-            LocalTensor<int32_t> off(TPosition::VECIN, 20736U, 1024U);
             GlobalTensor<uint32_t> gx; gx.SetGlobalBuffer((__gm__ uint32_t*)x, 4032U);
             GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y + static_cast<uint64_t>(blk) * 1008U, 1008U);
             DataCopy(in, gx, DataCopyParams{1, 504, 0, 0});
-            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            __ubuf__ int32_t* pOff = (__ubuf__ int32_t*)off.GetPhyAddr();
-            int32_t base = static_cast<int32_t>(blk * 4U);
-            for (uint32_t r = 0U; r < 8U; ++r) pOff[r] = base + static_cast<int32_t>(r * 16U);
-            SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
-            GenTreeAdds(off, 8U, 1024U, 128);
-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-            Gather(out, in, off.ReinterpretCast<uint32_t>(), 0U, 1008U);
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            uint64_t rsvdCnt = 0;
+            GatherMaskParams gmParams(1, 63, 8, 0);
+            GatherMask(out, in, static_cast<uint8_t>(3U + blk), false, 0U, gmParams, rsvdCnt);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
             DataCopy(gy, out, DataCopyParams{1, 126, 0, 0});
             return;
