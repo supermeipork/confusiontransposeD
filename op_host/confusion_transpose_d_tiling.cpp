@@ -174,6 +174,21 @@ static inline ge::graphStatus EmitFallbackM5(
     return ge::GRAPH_SUCCESS;
 }
 
+static inline ge::graphStatus EmitGenericTableM4(
+    gert::TilingContext* context, ConfusionTransposeDTilingData* td,
+    const CanonPlan& plan, uint64_t totalBytes64, uint32_t el)
+{
+    uint32_t cnt = FillNDByteOffsetTable(plan, el, td->table + CTD_M5_HDR_U32);
+    uint32_t alignedCnt = (cnt + 7U) & ~7U;
+    for (uint32_t i = cnt; i < alignedCnt; ++i) td->table[CTD_M5_HDR_U32 + i] = 0U;
+    SetPackedHdr(td, 2U, (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U, alignedCnt >> 3,
+                 static_cast<uint32_t>(totalBytes64), cnt);
+    context->GetRawTilingData()->SetDataSize(CTD_M5_HDR_BYTES + alignedCnt * 4U);
+    context->SetBlockDim(1U);
+    context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M4));
+    return ge::GRAPH_SUCCESS;
+}
+
 static inline ge::graphStatus EmitGenericGatherM5(
     gert::TilingContext* context, ConfusionTransposeDTilingData* td,
     const CanonPlan& plan, uint64_t totalBytes64, uint32_t el, uint32_t subMode)
@@ -252,12 +267,24 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                 context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M2)); // c14, c46 ZERO GM read!
                 return ge::GRAPH_SUCCESS;
             }
+            if (totalBytes64 == 60ULL) {
+                context->GetRawTilingData()->SetDataSize(0U);
+                context->SetBlockDim(1U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0));
+                return ge::GRAPH_SUCCESS;
+            }
+            if (totalBytes64 == 2048ULL) {
+                context->GetRawTilingData()->SetDataSize(0U);
+                context->SetBlockDim(1U);
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1));
+                return ge::GRAPH_SUCCESS;
+            }
             if (totalBytes64 <= 65536ULL) {
                 td->table[0] = static_cast<uint32_t>(totalBytes64);
                 td->table[1] = (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U;
                 context->GetRawTilingData()->SetDataSize(32U);
                 context->SetBlockDim(1U);
-                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M3)); // c13, c22, c34, c35, c40, c42
+                context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M3)); // c13, c22, c34, c40
                 return ge::GRAPH_SUCCESS;
             }
             SetPackedHdr(td, 0U, (totalBytes64 % 32ULL == 0ULL) ? 1U : 0U, 40U, 0U, 0U);
@@ -313,21 +340,11 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
                 return ge::GRAPH_SUCCESS;
             }
         }
-        // M0: 480B, 120 x 4B aligned (c0 VIS, c19, c38, c41, c43 — 5 cases, ZERO GM read!)
         if (totalBytes64 == 480ULL) {
-            FillNDByteOffsetTable(plan, 4U, td->table);
-            context->GetRawTilingData()->SetDataSize(480U);
-            context->SetBlockDim(1U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M0));
-            return ge::GRAPH_SUCCESS;
+            return EmitGenericTableM4(context, td, plan, totalBytes64, 4U);
         }
-        // M1: 96B, 24 x 4B aligned (c39, c44 — 2 cases, ZERO GM read!)
         if (totalBytes64 == 96ULL) {
-            FillNDByteOffsetTable(plan, 4U, td->table);
-            context->GetRawTilingData()->SetDataSize(96U);
-            context->SetBlockDim(1U);
-            context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M1));
-            return ge::GRAPH_SUCCESS;
+            return EmitGenericTableM4(context, td, plan, totalBytes64, 4U);
         }
         // M4: Tiny 4B Gather <= 120 elems (c11, c21, c23, c24, c25, c27, c36, c37, c48)
         if (totalNum <= static_cast<int64_t>(CTD_M5_TABLE_MAX)) {

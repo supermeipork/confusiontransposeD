@@ -49,9 +49,9 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
     if constexpr (Tag::isFloat) {
         // fp32.o (ultra-compact 6-slot + native Vnchw32 for c31/c29/c16!):
         if constexpr (schMode == CTD_M0) {
-            NsConfusionTransposeD::RunExactGather<480U, 120U, 4U, true>(x, y, tiling);  // c0, c19, c38, c41, c43
+            NsConfusionTransposeD::RunFp32TinyCopy60(x, y);
         } else if constexpr (schMode == CTD_M1) {
-            NsConfusionTransposeD::RunExactGather<96U, 24U, 4U, true>(x, y, tiling);    // c39, c44
+            NsConfusionTransposeD::RunFp32TinyCopy2048(x, y);
         } else if constexpr (schMode == CTD_M2) {
             NsConfusionTransposeD::RunExactCopy4B(x, y);                                 // c14, c46
         } else if constexpr (schMode == CTD_M3) {

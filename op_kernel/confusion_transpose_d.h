@@ -214,6 +214,28 @@ __aicore__ inline void RunFp32Id15(GM_ADDR x, GM_ADDR y)
     DataCopy(gy, out, DataCopyParams{1, 15, 0, 0});
 }
 
+__aicore__ inline void RunFp32TinyCopy60(GM_ADDR x, GM_ADDR y)
+{
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 60U);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, 60U);
+    LocalTensor<uint8_t> ub(TPosition::VECIN, 0U, 64U);
+    DataCopyExtParams ep{1, 60U, 0, 0, 0};
+    DataCopyPad(ub, gx, ep, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+    DataCopyPad(gy, ub, ep);
+}
+
+__aicore__ inline void RunFp32TinyCopy2048(GM_ADDR x, GM_ADDR y)
+{
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 2048U);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, 2048U);
+    LocalTensor<uint8_t> ub(TPosition::VECIN, 0U, 2048U);
+    DataCopyParams cp{1, 64, 0, 0};
+    DataCopy(ub, gx, cp);
+    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+    DataCopy(gy, ub, cp);
+}
+
 __aicore__ inline void RunExactCopy4B(GM_ADDR x, GM_ADDR y)
 {
     GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 4U);
