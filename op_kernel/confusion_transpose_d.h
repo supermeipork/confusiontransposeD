@@ -919,54 +919,47 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
     uint32_t arg16 = (w0 >> 16) & 0xFFFFU;
     uint32_t blk = GetBlockIdx();
 
-    // subMode 7: c29 [128, 128] fp32 -> 4c NATIVE TransDataTo5HD<uint32_t> (ZERO Gather, ZERO GenTree!)
+    // subMode 7: c29 [128, 128] fp32 -> 4c 2x2 tile (64x64 tiles), chunked V||MTE3
     if (subMode == 7U) {
         if (blk >= 4U) return;
-        LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 5120U);
-        LocalTensor<uint32_t> out(TPosition::VECOUT, 20736U, 4608U);
-        LocalTensor<uint64_t> tab(TPosition::VECIN, 39168U, 32U);
-        GlobalTensor<uint32_t> gx; gx.SetGlobalBuffer((__gm__ uint32_t*)x + blk * 32U, 16384U);
-        GlobalTensor<uint32_t> gy; gy.SetGlobalBuffer((__gm__ uint32_t*)y + blk * 4096U, 4096U);
-        DataCopy(in, gx, DataCopyParams{128, 4, 12, 1});
+        uint32_t g = blk >> 1;
+        uint32_t h = blk & 1U;
+        LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 4608U);
+        LocalTensor<uint32_t> out(TPosition::VECOUT, 20480U, 4608U);
+        LocalTensor<uint64_t> tab(TPosition::VECIN, 40960U, 64U);
+        GlobalTensor<uint32_t> gx;
+        gx.SetGlobalBuffer((__gm__ uint32_t*)x + static_cast<uint64_t>(h * 64U) * 128U + g * 64U, 64U * 128U);
+        DataCopy(in, gx, DataCopyParams{64, 8, 8, 1});
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        const uint32_t inB32 = static_cast<uint32_t>(((uint64_t)in.GetPhyAddr() >> 5U) & 0x1FFFU);
-        const uint32_t outB32 = static_cast<uint32_t>(((uint64_t)out.GetPhyAddr() >> 5U) & 0x1FFFU);
         __ubuf__ uint64_t* tp = (__ubuf__ uint64_t*)tab.GetPhyAddr();
         constexpr uint64_t kK = 0x0001000100010001ULL;
-        constexpr uint64_t kCs = 0x000F000A00050000ULL;   // src fields [0,5,10,15]
-        constexpr uint64_t kDs = 0x0014001400140014ULL;   // +20 per word
-        constexpr uint64_t kCd = 0x0013001200010000ULL;   // dst fields [0,1,18,19]
-        constexpr uint64_t kDd = 0x0024002400240024ULL;   // +36 per word
+        constexpr uint64_t kCs = 0x001B001200090000ULL;
+        constexpr uint64_t kDs = 0x0024002400240024ULL;
+        constexpr uint64_t kCd = 0x000A000900010000ULL;
+        constexpr uint64_t kDd = 0x0012001200120012ULL;
+        uint32_t inBlk = static_cast<uint32_t>(((uint64_t)in.GetPhyAddr() >> 5U) & 0x1FFFU);
+        uint32_t outBlk = static_cast<uint32_t>(((uint64_t)out.GetPhyAddr() >> 5U) & 0x1FFFU);
         #pragma unroll
-        for (uint32_t cs = 0U; cs < 4U; ++cs) {
-            uint64_t ws = static_cast<uint64_t>(inB32 + cs) * kK + kCs;
-            tp[cs * 4U + 0U] = ws;
-            tp[cs * 4U + 1U] = ws + kDs;
-            tp[cs * 4U + 2U] = ws + 2ULL * kDs;
-            tp[cs * 4U + 3U] = ws + 3ULL * kDs;
-            uint64_t wd = static_cast<uint64_t>(outB32 + cs * 144U) * kK + kCd;
-            tp[16U + cs * 4U + 0U] = wd;
-            tp[16U + cs * 4U + 1U] = wd + kDd;
-            tp[16U + cs * 4U + 2U] = wd + 2ULL * kDd;
-            tp[16U + cs * 4U + 3U] = wd + 3ULL * kDd;
+        for (uint32_t gb = 0U; gb < 8U; ++gb) {
+            uint64_t ws = static_cast<uint64_t>(inBlk + gb) * kK + kCs;
+            tp[gb * 4U + 0U] = ws; tp[gb * 4U + 1U] = ws + kDs;
+            tp[gb * 4U + 2U] = ws + 2ULL * kDs; tp[gb * 4U + 3U] = ws + 3ULL * kDs;
+            uint64_t wd = static_cast<uint64_t>(outBlk + gb * 72U) * kK + kCd;
+            tp[32U + gb * 4U + 0U] = wd; tp[32U + gb * 4U + 1U] = wd + kDd;
+            tp[32U + gb * 4U + 2U] = wd + 2ULL * kDd; tp[32U + gb * 4U + 3U] = wd + 3ULL * kDd;
         }
         SetFlag<HardEvent::S_V>(EVENT_ID0); WaitFlag<HardEvent::S_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        DataCopyParams cw8{8, 16, 2, 0};
-        Vnchw32OneVld(tp + 16U, tp, 8, 2, 80);
-        SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
+        GlobalTensor<uint32_t> gy;
+        gy.SetGlobalBuffer((__gm__ uint32_t*)y + static_cast<uint64_t>(g * 64U) * 128U + h * 64U, 64U * 128U);
+        DataCopyParams cw{8, 8, 1, 8};
         #pragma unroll
-        for (uint32_t cs = 1U; cs < 4U; ++cs) {
-            Vnchw32OneVld(tp + 16U + cs * 4U, tp + cs * 4U, 8, 2, 80);
-            event_t es = (cs & 1U) ? EVENT_ID3 : EVENT_ID2;
-            event_t ew = ((cs - 1U) & 1U) ? EVENT_ID3 : EVENT_ID2;
-            SetFlag<HardEvent::V_MTE3>(es);
-            WaitFlag<HardEvent::V_MTE3>(ew);
-            uint32_t pc = cs - 1U;
-            DataCopy(gy[pc * 1024U], out[pc * 1152U], cw8);
+        for (uint32_t gb = 0U; gb < 8U; ++gb) {
+            Vnchw32OneVld(tp + 32U + gb * 4U, tp + gb * 4U, 4, 2, 144);
+            event_t ev = (gb & 1U) ? EVENT_ID3 : EVENT_ID2;
+            SetFlag<HardEvent::V_MTE3>(ev); WaitFlag<HardEvent::V_MTE3>(ev);
+            DataCopy(gy[gb * 1024U], out[gb * 576U], cw);
         }
-        WaitFlag<HardEvent::V_MTE3>(EVENT_ID3);
-        DataCopy(gy[3072U], out[3456U], cw8);
         return;
     }
 
