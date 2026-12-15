@@ -82,6 +82,26 @@ __aicore__ inline void RunC1TransTmp(GM_ADDR x, GM_ADDR y)
     DataCopy(gy, out2, DataCopyParams{1, 8, 0, 0});
 }
 
+__aicore__ inline void RunC45Tmp(GM_ADDR x, GM_ADDR y)
+{
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 128U);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, 256U, 128U);
+    LocalTensor<uint32_t> off(TPosition::VECIN, 512U, 64U);
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, 128U);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, 128U);
+    DataCopy(in, gx, DataCopyParams{1, 4, 0, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    const uint64_t vals[32] = {0x0000001000000000ULL,0x0000003000000020ULL,0x0000005000000040ULL,0x0000007000000060ULL,0x0000001200000002ULL,0x0000003200000022ULL,0x0000005200000042ULL,0x0000007200000062ULL,0x0000001400000004ULL,0x0000003400000024ULL,0x0000005400000044ULL,0x0000007400000064ULL,0x0000001600000006ULL,0x0000003600000026ULL,0x0000005600000046ULL,0x0000007600000066ULL,0x0000001800000008ULL,0x0000003800000028ULL,0x0000005800000048ULL,0x0000007800000068ULL,0x0000001a0000000aULL,0x0000003a0000002aULL,0x0000005a0000004aULL,0x0000007a0000006aULL,0x0000001c0000000cULL,0x0000003c0000002cULL,0x0000005c0000004cULL,0x0000007c0000006cULL,0x0000001e0000000eULL,0x0000003e0000002eULL,0x0000005e0000004eULL,0x0000007e0000006eULL};
+    __ubuf__ uint64_t* p = (__ubuf__ uint64_t*)off.GetPhyAddr();
+    #pragma unroll
+    for (uint32_t i = 0U; i < 32U; ++i) p[i] = vals[i];
+    SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    Gather(out.ReinterpretCast<uint16_t>(), in.ReinterpretCast<uint16_t>(), off, 0U, 64U);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    DataCopy(gy, out, DataCopyParams{1, 4, 0, 0});
+}
+
 template <uint32_t kBytes, uint32_t kElems, uint32_t kRowStrideBytes>
 __aicore__ inline void RunExactGatherOnChip2B(GM_ADDR x, GM_ADDR y)
 {

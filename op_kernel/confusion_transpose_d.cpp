@@ -66,7 +66,7 @@ __global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR w
         if constexpr (schMode == CTD_M0) {
             NsConfusionTransposeD::RunC1TransTmp(x, y);
         } else if constexpr (schMode == CTD_M1) {
-            NsConfusionTransposeD::RunExactGatherOnChip2B<128U, 64U, 16U>(x, y);       // c45 HID on-chip offsets
+            NsConfusionTransposeD::RunC45Tmp(x, y);
         } else if constexpr (schMode == CTD_M2) {
             NsConfusionTransposeD::RunC30Vnchw(x, y);                                   // c30 HID (4c)
         } else if constexpr (schMode == CTD_M3) {
