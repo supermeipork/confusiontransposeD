@@ -782,7 +782,6 @@ __aicore__ inline void RunC33Vnchw(GM_ADDR x, GM_ADDR y)
         Adds<int16_t>(tabI16[q * 16U], tabI16[0U], static_cast<int16_t>(272U * q), 16);
         Adds<int16_t>(tabI16[128U + q * 16U], tabI16[128U], static_cast<int16_t>(q), 16);
     }
-    PipeBarrier<PIPE_V>();
     Duplicate<uint16_t>(maskLo, static_cast<uint16_t>(0x00FF), 128U);
     #pragma unroll
     for (uint32_t q = 0U; q < 8U; ++q) {
@@ -796,7 +795,6 @@ __aicore__ inline void RunC33Vnchw(GM_ADDR x, GM_ADDR y)
         else WaitFlag<HardEvent::MTE2_V>(EVENT_ID7);
         Vnchw16OneVld(tp + 32U + q * 4U, tp + q * 4U, 16, 128, 1);
     }
-    PipeBarrier<PIPE_V>();
     LocalTensor<uint16_t> TrU16 = TrIn.ReinterpretCast<uint16_t>();
     LocalTensor<uint16_t> tmpIu = tmpI.ReinterpretCast<uint16_t>();
     uint64_t mask2[2] = {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL};
@@ -808,15 +806,12 @@ __aicore__ inline void RunC33Vnchw(GM_ADDR x, GM_ADDR y)
         uint32_t bOff = c * 32768U;
         And<uint16_t>(tmpIu, TrU16[eOff], maskLo, mask2, 128, andParams);
         ShiftRight<uint16_t>(tmpIu[128U], TrU16[eOff], static_cast<uint16_t>(8), mask2, 128, rpWide, false);
-        PipeBarrier<PIPE_V>();
-        Cast<half, int16_t>(tmpH, tmpI, RoundMode::CAST_RINT, 32768);
-        PipeBarrier<PIPE_V>();
-        if (c == 0U) {
+            Cast<half, int16_t>(tmpH, tmpI, RoundMode::CAST_RINT, 32768);
+            if (c == 0U) {
             Cast<uint8_t, half>(TrOut[bOff], tmpH, RoundMode::CAST_RINT, 32768);
             SetFlag<HardEvent::V_MTE3>(EVENT_ID2); WaitFlag<HardEvent::V_MTE3>(EVENT_ID2);
             DataCopy(gy[bOff], TrOut[bOff], DataCopyParams{1, 1024, 0, 0});
-            PipeBarrier<PIPE_V>();
-        } else {
+                } else {
             #pragma unroll
             for (uint32_t k = 0U; k < 4U; ++k) {
                 uint32_t so = k * 8192U;
