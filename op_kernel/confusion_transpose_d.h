@@ -1067,34 +1067,53 @@ __aicore__ inline void RunColdFallback(GM_ADDR x, GM_ADDR y, GM_ADDR tiling, uin
     LocalTensor<uint8_t> tileAll(TPosition::VECIN, 0U, kUbTileBytes);
     LocalTensor<uint8_t> outAll(TPosition::VECOUT, kUbTileBytes, kUbOutBytes);
     const uint32_t totalRows = totalNum / innerLen;
-    // Vector 2D transpose fast path using TransDataTo5HD for fp16/bf16/fp32/int32
-    if (levelNum == 2U && levelStep[1] == 1U &&
-        innerStep == levelLen[1] && (el == 2U || el == 4U)) {
+    // Vector 2D/batched transpose fast path using TransDataTo5HD for 16/32-bit elements
+    if (levelNum >= 2U && levelStep[1] == 1U && innerStep == levelLen[1] && (el == 2U || el == 4U)) {
         const uint32_t R = innerLen;
-        const uint32_t C = totalRows;
-        uint32_t Rpad = ((R + 15U) / 16U) * 16U;
-        if (Rpad < 32U) Rpad = 32U;
-        const uint32_t blockCols = (el == 2U) ? 16U : 8U;
-        const uint32_t Cpad = ((C + blockCols - 1U) / blockCols) * blockCols;
-        const uint32_t numCb = Cpad / blockCols;
-        const uint32_t outPitch = Rpad * el;
-        const uint32_t outBufBytes = blockCols * outPitch;
-        const uint32_t maxSliceCb = (numCb + blkNum - 1U) / blkNum;
-        const uint32_t maxRowPitch = maxSliceCb * blockCols * el;
-        if (Rpad <= 4080U && maxRowPitch <= 131070U &&
-            Rpad * maxRowPitch + 2U * outBufBytes <= 163840U) {
-            {
-                uint32_t cbBegin = (numCb * blkIdx) / blkNum;
-                uint32_t cbEnd = (numCb * (blkIdx + 1U)) / blkNum;
-                uint32_t sliceCb = cbEnd - cbBegin;
-                if (sliceCb > 0U) {
-                    uint32_t sliceStartCol = cbBegin * blockCols;
+        const uint32_t C = innerStep;
+        uint64_t batch64 = 1U;
+        uint64_t expectStep = static_cast<uint64_t>(R) * C;
+        bool vecShapeOk = true;
+        for (uint32_t j = 2U; j < levelNum; ++j) {
+            if (levelLen[j] == 0U || levelStep[j] != expectStep) { vecShapeOk = false; break; }
+            batch64 *= levelLen[j];
+            expectStep *= levelLen[j];
+        }
+        if (vecShapeOk && static_cast<uint64_t>(totalRows) == static_cast<uint64_t>(C) * batch64 &&
+            batch64 <= 65535U) {
+            const uint32_t batch = static_cast<uint32_t>(batch64);
+            uint32_t Rpad = ((R + 15U) / 16U) * 16U;
+            if (Rpad < 32U) Rpad = 32U;
+            const uint32_t blockCols = (el == 2U) ? 16U : 8U;
+            const uint32_t Cpad = ((C + blockCols - 1U) / blockCols) * blockCols;
+            const uint32_t numCb = Cpad / blockCols;
+            const uint64_t totalItems64 = static_cast<uint64_t>(batch) * numCb;
+            const uint32_t totalItems = static_cast<uint32_t>(totalItems64);
+            const uint32_t outPitch = Rpad * el;
+            const uint32_t outBufBytes = blockCols * outPitch;
+            const uint32_t maxItems = (totalItems + blkNum - 1U) / blkNum;
+            const uint32_t maxSliceCb = (maxItems < numCb) ? maxItems : numCb;
+            const uint32_t maxRowPitch = maxSliceCb * blockCols * el;
+            if (totalItems64 <= 0xFFFFFFFFULL &&
+                Rpad <= 4080U && maxRowPitch <= 131070U &&
+                Rpad * maxRowPitch + 2U * outBufBytes <= 163840U) {
+                uint32_t itemBegin = static_cast<uint32_t>((totalItems64 * blkIdx) / blkNum);
+                uint32_t itemEnd = static_cast<uint32_t>((totalItems64 * (blkIdx + 1U)) / blkNum);
+                for (uint32_t item = itemBegin; item < itemEnd; ) {
+                    uint32_t b = item / numCb;
+                    uint32_t cbStart = item % numCb;
+                    uint32_t sliceCb = itemEnd - item;
+                    uint32_t remBatch = numCb - cbStart;
+                    if (sliceCb > remBatch) sliceCb = remBatch;
+                    if (sliceCb > maxSliceCb) sliceCb = maxSliceCb;
+                    uint32_t sliceStartCol = cbStart * blockCols;
                     uint32_t sliceMaxCols = sliceCb * blockCols;
                     uint32_t sliceCols = C - sliceStartCol;
                     if (sliceCols > sliceMaxCols) sliceCols = sliceMaxCols;
                     const uint32_t rowPitch = sliceCb * blockCols * el;
                     const uint32_t inBytes = Rpad * rowPitch;
                     const uint32_t gapBlocks = ((outPitch - ((R * el + 31U) & ~31U)) / 32U);
+                    uint64_t inElem = static_cast<uint64_t>(b) * R * C + sliceStartCol;
                     GlobalTensor<uint8_t> gx2; gx2.SetGlobalBuffer((__gm__ uint8_t*)x, totalBytes);
                     GlobalTensor<uint8_t> gy2; gy2.SetGlobalBuffer((__gm__ uint8_t*)y, totalBytes);
                     LocalTensor<uint8_t> inBuf(TPosition::VECIN, 0U, inBytes);
@@ -1105,7 +1124,7 @@ __aicore__ inline void RunColdFallback(GM_ADDR x, GM_ADDR y, GM_ADDR tiling, uin
                     DataCopyExtParams inEp{static_cast<uint16_t>(R), sliceCols * el,
                                            (C - sliceCols) * el, 0U, 0U};
                     DataCopyPadExtParams<uint8_t> padp{false, 0, 0, 0};
-                    DataCopyPad(inBuf, gx2[static_cast<uint64_t>(sliceStartCol) * el], inEp, padp);
+                    DataCopyPad(inBuf, gx2[inElem * el], inEp, padp);
                     SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
                     uint64_t srcList[16], dstList[16];
                     TransDataTo5HDParams tp;
@@ -1140,18 +1159,19 @@ __aicore__ inline void RunColdFallback(GM_ADDR x, GM_ADDR y, GM_ADDR tiling, uin
                             TransDataTo5HD<uint32_t>(dstList, srcList, tp);
                         }
                         SetFlag<HardEvent::V_MTE3>(ev); WaitFlag<HardEvent::V_MTE3>(ev);
-                        uint32_t rowStart = (cbBegin + cb) * blockCols;
-                        if (rowStart < C) {
-                            uint32_t validRows = C - rowStart;
-                            if (validRows > blockCols) validRows = blockCols;
-                            DataCopyExtParams outEp{static_cast<uint16_t>(validRows), R * el, gapBlocks, 0U, 0U};
-                            DataCopyPad(gy2[static_cast<uint64_t>(rowStart) * R * el], outBuf[s], outEp);
-                        }
+                        uint32_t rowStart = (cbStart + cb) * blockCols;
+                        uint32_t validRows = C - rowStart;
+                        if (validRows > blockCols) validRows = blockCols;
+                        uint64_t outRow = static_cast<uint64_t>(b) * C + rowStart;
+                        DataCopyExtParams outEp{static_cast<uint16_t>(validRows), R * el, gapBlocks, 0U, 0U};
+                        DataCopyPad(gy2[outRow * R * el], outBuf[s], outEp);
                         if (cb + 2U < sliceCb) SetFlag<HardEvent::MTE3_V>(ev);
                     }
+                    item += sliceCb;
+                    if (item < itemEnd) PipeBarrier<PIPE_ALL>();
                 }
+                return;
             }
-            return;
         }
     }
     if (tileFast) {
