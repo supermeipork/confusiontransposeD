@@ -882,8 +882,11 @@ __aicore__ inline void Vnchw16OneVld(
 __aicore__ inline void RunC32Vnchw(GM_ADDR x, GM_ADDR y)
 {
     uint32_t blk = GetBlockIdx();
-    if (blk >= 16U) return;
-    uint32_t b0 = blk * 4U;
+    uint32_t nBlk = GetBlockNum();
+    if (nBlk == 0U || nBlk > 64U) nBlk = 32U;
+    if (blk >= nBlk) return;
+    uint32_t myB = 64U / nBlk;
+    uint32_t b0 = blk * myB;
     constexpr uint32_t kOutPitch = 544U;
     constexpr uint32_t kOutBytes = 64U * 544U;
     LocalTensor<uint16_t> inBuf[2] = {
@@ -930,12 +933,12 @@ __aicore__ inline void RunC32Vnchw(GM_ADDR x, GM_ADDR y)
         }
     }
     SetFlag<HardEvent::S_V>(EVENT_ID0); WaitFlag<HardEvent::S_V>(EVENT_ID0);
-    for (uint32_t k = 0U; k < 4U; ++k) {
+    for (uint32_t k = 0U; k < myB; ++k) {
         uint32_t s = k & 1U;
         uint32_t sn = s ^ 1U;
         event_t ev = (s == 0U) ? EVENT_ID0 : EVENT_ID1;
         event_t evn = (sn == 0U) ? EVENT_ID0 : EVENT_ID1;
-        if (k + 1U < 4U) {
+        if (k + 1U < myB) {
             if (k >= 1U) WaitFlag<HardEvent::V_MTE2>(evn);
             GlobalTensor<uint16_t> gxn; gxn.SetGlobalBuffer((__gm__ uint16_t*)x + static_cast<uint64_t>(b0 + k + 1U) * 16384U, 16384U);
             DataCopy(inBuf[sn], gxn, cp); SetFlag<HardEvent::MTE2_V>(evn);
@@ -951,10 +954,10 @@ __aicore__ inline void RunC32Vnchw(GM_ADDR x, GM_ADDR y)
         Vnchw16OneVld(dt0 + 8U, st0 + 8U, 16, 1, 64); SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID3); DataCopy(gy[16U * 256U], outBuf[s][16U * 272U], cw);
         Vnchw16OneVld(dt0 + 12U, st0 + 12U, 16, 1, 64); SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
-        if (k + 2U < 4U) SetFlag<HardEvent::V_MTE2>(ev);
+        if (k + 2U < myB) SetFlag<HardEvent::V_MTE2>(ev);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID2); DataCopy(gy[32U * 256U], outBuf[s][32U * 272U], cw);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID3); DataCopy(gy[48U * 256U], outBuf[s][48U * 272U], cw);
-        if (k + 2U < 4U) SetFlag<HardEvent::MTE3_V>(ev);
+        if (k + 2U < myB) SetFlag<HardEvent::MTE3_V>(ev);
     }
 }
 
@@ -1724,9 +1727,13 @@ __aicore__ inline void RunFp32HeavyAdds(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
 
     // subMode 6: c31 [32, 32768] fp32 -> 16c NATIVE TransDataTo5HD<uint32_t> TRUE 3-stage pipe (-3.39us official!)
     if (subMode == 6U) {
-        if (blk >= 16U) return;
-        uint32_t myTiles = 16U;
-        uint32_t startT = blk * 16U;
+        uint32_t nBlk = GetBlockNum();
+        if (nBlk == 0U) nBlk = 16U;
+        if (blk >= nBlk) return;
+        uint32_t baseT = 256U / nBlk;
+        uint32_t remT = 256U % nBlk;
+        uint32_t myTiles = baseT + ((blk < remT) ? 1U : 0U);
+        uint32_t startT = blk * baseT + ((blk < remT) ? blk : remT);
         LocalTensor<uint32_t> inBuf[2] = {
             LocalTensor<uint32_t>(TPosition::VECIN, 0U, 4352U),
             LocalTensor<uint32_t>(TPosition::VECIN, 34304U, 4352U)

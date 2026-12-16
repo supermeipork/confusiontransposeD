@@ -368,7 +368,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
             if (R == 32U && C == 32768U) {
                 SetPackedHdr(td, 6U, 0U, 0U, 0U, 0U);
                 context->GetRawTilingData()->SetDataSize(32U);
-                context->SetBlockDim(16U);
+                context->SetBlockDim(32U);
                 context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M5));
                 return ge::GRAPH_SUCCESS;
             }
@@ -459,7 +459,7 @@ static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* contex
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M2)); return ge::GRAPH_SUCCESS;
         }
         if (isBatch2D && plan.dims[0] == 64 && plan.dims[1] == 256 && plan.dims[2] == 64) {
-            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(16U);
+            context->GetRawTilingData()->SetDataSize(0U); context->SetBlockDim(32U);
             context->SetTilingKey(GET_TPL_TILING_KEY(CTD_M3));
             return ge::GRAPH_SUCCESS;
         }
