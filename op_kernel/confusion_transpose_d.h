@@ -1077,6 +1077,59 @@ __aicore__ inline void GenUbReorderDispatch(
     }
 }
 
+template <uint32_t kRank>
+__aicore__ inline void GenUbOffsetChunk(__ubuf__ int32_t* dst, uint32_t n,
+    uint32_t* coords, const uint32_t* outDims, const uint32_t* mappedStrides,
+    const uint32_t* wrapDelta, uint32_t& inIdx, uint32_t el)
+{
+    if constexpr (kRank == 3U) {
+        uint32_t c0 = coords[0], c1 = coords[1], c2 = coords[2];
+        const uint32_t s0 = mappedStrides[0], s1 = mappedStrides[1], s2 = mappedStrides[2];
+        const uint32_t d0 = outDims[0], d1 = outDims[1], d2 = outDims[2];
+        const uint32_t w1 = wrapDelta[1], w2 = wrapDelta[2];
+        for (uint32_t k = 0U; k < n; ++k) {
+            dst[k] = static_cast<int32_t>(inIdx * el);
+            c2++; inIdx += s2;
+            if (c2 == d2) {
+                c2 = 0U; inIdx -= w2;
+                c1++; inIdx += s1;
+                if (c1 == d1) {
+                    c1 = 0U; inIdx -= w1;
+                    c0++; inIdx += s0;
+                    if (c0 == d0) c0 = 0U;
+                }
+            }
+        }
+        coords[0] = c0; coords[1] = c1; coords[2] = c2;
+    } else {
+        for (uint32_t k = 0U; k < n; ++k) {
+            dst[k] = static_cast<int32_t>(inIdx * el);
+            #pragma unroll
+            for (int dd = static_cast<int>(kRank) - 1; dd >= 0; --dd) {
+                coords[dd]++;
+                inIdx += mappedStrides[dd];
+                if (coords[dd] < outDims[dd]) break;
+                inIdx -= wrapDelta[dd];
+                coords[dd] = 0U;
+            }
+        }
+    }
+}
+
+__aicore__ inline void GenUbOffsetDispatch(__ubuf__ int32_t* dst, uint32_t n, uint32_t rank,
+    uint32_t* coords, const uint32_t* outDims, const uint32_t* mappedStrides,
+    const uint32_t* wrapDelta, uint32_t& inIdx, uint32_t el)
+{
+    switch (rank) {
+        case 2U: GenUbOffsetChunk<2U>(dst,n,coords,outDims,mappedStrides,wrapDelta,inIdx,el); break;
+        case 3U: GenUbOffsetChunk<3U>(dst,n,coords,outDims,mappedStrides,wrapDelta,inIdx,el); break;
+        case 4U: GenUbOffsetChunk<4U>(dst,n,coords,outDims,mappedStrides,wrapDelta,inIdx,el); break;
+        case 5U: GenUbOffsetChunk<5U>(dst,n,coords,outDims,mappedStrides,wrapDelta,inIdx,el); break;
+        case 6U: GenUbOffsetChunk<6U>(dst,n,coords,outDims,mappedStrides,wrapDelta,inIdx,el); break;
+        default: GenUbOffsetChunk<8U>(dst,n,coords,outDims,mappedStrides,wrapDelta,inIdx,el); break;
+    }
+}
+
 __aicore__ inline void RunColdFallback(GM_ADDR x, GM_ADDR y, GM_ADDR tiling, uint32_t rank)
 {
     const uint32_t blkIdx = GetBlockIdx();
@@ -1140,6 +1193,47 @@ __aicore__ inline void RunColdFallback(GM_ADDR x, GM_ADDR y, GM_ADDR tiling, uin
             GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, totalBytes);
             LocalTensor<uint8_t> inAll(TPosition::VECIN, 0U, kGenInBytes);
             LocalTensor<uint8_t> outChunk(TPosition::VECOUT, kGenInBytes, kGenOutBytes);
+            if (el == 2U || el == 4U) {
+                const uint32_t maxGatherCount = (el == 2U) ? 32767U : 16383U;
+                const uint32_t offOff = (totalBytes + 31U) & ~31U;
+                uint32_t n = oEnd - oBegin;
+                const uint32_t outOff = (offOff + ((n * 4U + 31U) & ~31U) + 31U) & ~31U;
+                if (n <= maxGatherCount && rank >= 2U && rank <= 8U &&
+                    offOff + ((n * 4U + 31U) & ~31U) <= 163840U &&
+                    outOff + n * el <= 163840U) {
+                    uint32_t ltmp = oBegin;
+                    for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
+                        coords[d] = ltmp % outDims[d];
+                        ltmp /= outDims[d];
+                    }
+                    uint32_t inIdx = 0U;
+                    for (uint32_t d = 0U; d < rank; ++d) inIdx += coords[d] * mappedStrides[d];
+                    LocalTensor<uint8_t> gIn(TPosition::VECIN, 0U, totalBytes);
+                    LocalTensor<int32_t> gOff(TPosition::VECIN, offOff, n);
+                    LocalTensor<uint8_t> gOut(TPosition::VECOUT, outOff, n * el);
+                    if ((totalBytes & 31U) == 0U) {
+                        DataCopy(gIn, gx, DataCopyParams{1U, static_cast<uint16_t>(totalBytes / 32U), 0U, 0U});
+                    } else {
+                        DataCopyExtParams inEp{1U, totalBytes, 0U, 0U, 0U};
+                        DataCopyPad(gIn, gx, inEp, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+                    }
+                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                    GenUbOffsetDispatch((__ubuf__ int32_t*)gOff.GetPhyAddr(), n, rank,
+                        coords, outDims, mappedStrides, wrapDelta, inIdx, el);
+                    SetFlag<HardEvent::S_V>(EVENT_ID1); WaitFlag<HardEvent::S_V>(EVENT_ID1);
+                    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                    LocalTensor<uint32_t> offU = gOff.ReinterpretCast<uint32_t>();
+                    if (el == 2U) {
+                        Gather(gOut.ReinterpretCast<uint16_t>(), gIn.ReinterpretCast<uint16_t>(), offU, 0U, n);
+                    } else {
+                        Gather(gOut.ReinterpretCast<uint32_t>(), gIn.ReinterpretCast<uint32_t>(), offU, 0U, n);
+                    }
+                    SetFlag<HardEvent::V_MTE3>(EVENT_ID0); WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                    DataCopyExtParams outEp{1U, n * el, 0U, 0U, 0U};
+                    DataCopyPad(gy[static_cast<uint64_t>(oBegin) * el], gOut, outEp);
+                    return;
+                }
+            }
             if ((totalBytes & 31U) == 0U) {
                 DataCopy(inAll, gx, DataCopyParams{1U, static_cast<uint16_t>(totalBytes / 32U), 0U, 0U});
             } else {
