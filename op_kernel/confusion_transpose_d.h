@@ -1067,6 +1067,93 @@ __aicore__ inline void RunColdFallback(GM_ADDR x, GM_ADDR y, GM_ADDR tiling, uin
     LocalTensor<uint8_t> tileAll(TPosition::VECIN, 0U, kUbTileBytes);
     LocalTensor<uint8_t> outAll(TPosition::VECOUT, kUbTileBytes, kUbOutBytes);
     const uint32_t totalRows = totalNum / innerLen;
+    // Vector 2D transpose fast path using TransDataTo5HD for fp16/bf16/fp32/int32
+    if (levelNum == 2U && levelStep[1] == 1U &&
+        innerStep == levelLen[1] && (el == 2U || el == 4U)) {
+        const uint32_t R = innerLen;
+        const uint32_t C = totalRows;
+        uint32_t Rpad = ((R + 15U) / 16U) * 16U;
+        if (Rpad < 32U) Rpad = 32U;
+        const uint32_t blockCols = (el == 2U) ? 16U : 8U;
+        const uint32_t Cpad = ((C + blockCols - 1U) / blockCols) * blockCols;
+        const uint32_t numCb = Cpad / blockCols;
+        const uint32_t outPitch = Rpad * el;
+        const uint32_t outBufBytes = blockCols * outPitch;
+        const uint32_t maxSliceCb = (numCb + blkNum - 1U) / blkNum;
+        const uint32_t maxRowPitch = maxSliceCb * blockCols * el;
+        if (Rpad <= 4080U && maxRowPitch <= 131070U &&
+            Rpad * maxRowPitch + 2U * outBufBytes <= 163840U) {
+            {
+                uint32_t cbBegin = (numCb * blkIdx) / blkNum;
+                uint32_t cbEnd = (numCb * (blkIdx + 1U)) / blkNum;
+                uint32_t sliceCb = cbEnd - cbBegin;
+                if (sliceCb > 0U) {
+                    uint32_t sliceStartCol = cbBegin * blockCols;
+                    uint32_t sliceMaxCols = sliceCb * blockCols;
+                    uint32_t sliceCols = C - sliceStartCol;
+                    if (sliceCols > sliceMaxCols) sliceCols = sliceMaxCols;
+                    const uint32_t rowPitch = sliceCb * blockCols * el;
+                    const uint32_t inBytes = Rpad * rowPitch;
+                    const uint32_t gapBlocks = ((outPitch - ((R * el + 31U) & ~31U)) / 32U);
+                    GlobalTensor<uint8_t> gx2; gx2.SetGlobalBuffer((__gm__ uint8_t*)x, totalBytes);
+                    GlobalTensor<uint8_t> gy2; gy2.SetGlobalBuffer((__gm__ uint8_t*)y, totalBytes);
+                    LocalTensor<uint8_t> inBuf(TPosition::VECIN, 0U, inBytes);
+                    LocalTensor<uint8_t> outBuf[2] = {
+                        LocalTensor<uint8_t>(TPosition::VECOUT, inBytes, outBufBytes),
+                        LocalTensor<uint8_t>(TPosition::VECOUT, inBytes + outBufBytes, outBufBytes)
+                    };
+                    DataCopyExtParams inEp{static_cast<uint16_t>(R), sliceCols * el,
+                                           (C - sliceCols) * el, 0U, 0U};
+                    DataCopyPadExtParams<uint8_t> padp{false, 0, 0, 0};
+                    DataCopyPad(inBuf, gx2[static_cast<uint64_t>(sliceStartCol) * el], inEp, padp);
+                    SetFlag<HardEvent::MTE2_V>(EVENT_ID0); WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                    uint64_t srcList[16], dstList[16];
+                    TransDataTo5HDParams tp;
+                    tp.dstHighHalf = false; tp.srcHighHalf = false;
+                    tp.repeatTimes = static_cast<uint8_t>(Rpad / 16U);
+                    tp.srcRepStride = static_cast<uint16_t>(rowPitch / 2U);
+                    tp.dstRepStride = (el == 2U) ? 1 : 2;
+                    uint64_t inB = (uint64_t)inBuf.GetPhyAddr();
+                    for (uint32_t cb = 0U; cb < sliceCb; ++cb) {
+                        uint32_t s = cb & 1U;
+                        event_t ev = (s == 0U) ? EVENT_ID0 : EVENT_ID1;
+                        if (cb >= 2U) WaitFlag<HardEvent::MTE3_V>(ev);
+                        uint64_t outB = (uint64_t)outBuf[s].GetPhyAddr();
+                        uint32_t cbOff = cb * 32U;
+                        if (el == 2U) {
+                            #pragma unroll
+                            for (uint32_t i = 0U; i < 16U; ++i) {
+                                srcList[i] = inB + i * rowPitch + cbOff;
+                                dstList[i] = outB + i * outPitch;
+                            }
+                            TransDataTo5HD<uint16_t>(dstList, srcList, tp);
+                        } else {
+                            #pragma unroll
+                            for (uint32_t i = 0U; i < 16U; ++i) {
+                                srcList[i] = inB + i * rowPitch + cbOff;
+                            }
+                            #pragma unroll
+                            for (uint32_t c = 0U; c < 8U; ++c) {
+                                dstList[2U * c] = outB + c * outPitch;
+                                dstList[2U * c + 1U] = outB + c * outPitch + 32U;
+                            }
+                            TransDataTo5HD<uint32_t>(dstList, srcList, tp);
+                        }
+                        SetFlag<HardEvent::V_MTE3>(ev); WaitFlag<HardEvent::V_MTE3>(ev);
+                        uint32_t rowStart = (cbBegin + cb) * blockCols;
+                        if (rowStart < C) {
+                            uint32_t validRows = C - rowStart;
+                            if (validRows > blockCols) validRows = blockCols;
+                            DataCopyExtParams outEp{static_cast<uint16_t>(validRows), R * el, gapBlocks, 0U, 0U};
+                            DataCopyPad(gy2[static_cast<uint64_t>(rowStart) * R * el], outBuf[s], outEp);
+                        }
+                        if (cb + 2U < sliceCb) SetFlag<HardEvent::MTE3_V>(ev);
+                    }
+                }
+            }
+            return;
+        }
+    }
     if (tileFast) {
         if (innerLen == 0U || ((innerLen * ((el + 31U) & ~31U)) > kUbTileBytes) || (innerLen * el > kUbOutBytes)) {
             if (blkIdx != 0U) return;
